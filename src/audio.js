@@ -405,6 +405,36 @@
         beep(1174.66, 0.11, 'sine', 0.09);
         beep(1479.98, 0.15, 'sine', 0.09, 0.075);
       },
+      brazierIgnite: function () {
+        noiseHit(0.32, 'bandpass', 620, 0.13);
+        noiseHit(0.22, 'highpass', 1800, 0.06, 0.05);
+        beep(440.0, 0.32, 'triangle', 0.09, 0.02);
+        beep(659.25, 0.44, 'sine', 0.1, 0.08);
+        beep(880.0, 0.56, 'sine', 0.08, 0.14);
+      },
+      flarePulse: function () {
+        toneDrop(260, 72, 0.34, 'sine', 0.17);
+        noiseHit(0.24, 'bandpass', 1480, 0.09);
+        beep(1046.5, 0.36, 'sine', 0.11, 0.03);
+        beep(1567.98, 0.45, 'triangle', 0.085, 0.08);
+        beep(2093.0, 0.38, 'sine', 0.055, 0.14);
+      },
+      iceCrack: function () {
+        noiseHit(0.065, 'highpass', 2400, 0.085);
+        beep(1860, 0.055, 'triangle', 0.05);
+      },
+      iceBreak: function () {
+        toneDrop(240, 68, 0.32, 'triangle', 0.16);
+        noiseHit(0.22, 'bandpass', 1950, 0.12);
+        noiseHit(0.18, 'lowpass', 520, 0.11, 0.03);
+      },
+      windGust: function () {
+        noiseHit(0.65, 'bandpass', 520, 0.11);
+        noiseHit(0.55, 'bandpass', 980, 0.06, 0.12);
+      },
+      skateTick: function () {
+        noiseHit(0.06, 'highpass', 2600, 0.032);
+      },
       win: function () {
         [261.63, 329.63, 392.0, 523.25].forEach(function (fr) {
           beep(fr, 2.2, 'triangle', 0.07);

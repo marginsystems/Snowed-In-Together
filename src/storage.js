@@ -5,6 +5,20 @@
   var STORAGE_KEY = 'snowedin.v1';
   var LEGACY_KEY = 'snowedContinueLevel';
 
+  function chapterCount() {
+    return Array.isArray(NS.CHAPTERS) && NS.CHAPTERS.length > 0 ? NS.CHAPTERS.length : 10;
+  }
+
+  function zeroStars(count) {
+    var out = [];
+    for (var i = 0; i < count; i++) out.push(0);
+    return out;
+  }
+
+  function isValidContinue(val, count) {
+    return typeof val === 'number' && isFinite(val) && Math.floor(val) === val && val >= 1 && val < count;
+  }
+
   function defaultState() {
     var prefersReduced = false;
     try {
@@ -17,7 +31,7 @@
       continueChapter: null,
       tutorialDone: false,
       bestScore: 0,
-      levelStars: [0, 0, 0],
+      levelStars: zeroStars(chapterCount()),
       settings: {
         pace: 'cosy',
         soundOn: true,
@@ -38,23 +52,27 @@
   }
 
   function load() {
+    var count = chapterCount();
     var data = defaultState();
     try {
       var raw = global.localStorage && global.localStorage.getItem(STORAGE_KEY);
       if (raw) {
         var parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
-          if (parsed.continueChapter === 1 || parsed.continueChapter === 2) {
-            data.continueChapter = parsed.continueChapter;
+          var cc = typeof parsed.continueChapter === 'number'
+            ? parsed.continueChapter
+            : parseInt(parsed.continueChapter, 10);
+          if (isValidContinue(cc, count)) {
+            data.continueChapter = cc;
           }
           data.tutorialDone = Boolean(parsed.tutorialDone);
           data.bestScore = Math.max(0, clampInt(parsed.bestScore, 0, 9999999, 0));
-          if (Array.isArray(parsed.levelStars) && parsed.levelStars.length >= 3) {
-            data.levelStars = [
-              clampInt(parsed.levelStars[0], 0, 3, 0),
-              clampInt(parsed.levelStars[1], 0, 3, 0),
-              clampInt(parsed.levelStars[2], 0, 3, 0)
-            ];
+          if (Array.isArray(parsed.levelStars)) {
+            var stars = zeroStars(count);
+            for (var i = 0; i < count && i < parsed.levelStars.length; i++) {
+              stars[i] = clampInt(parsed.levelStars[i], 0, 3, 0);
+            }
+            data.levelStars = stars;
           }
           if (parsed.settings && typeof parsed.settings === 'object') {
             var s = parsed.settings;
@@ -72,7 +90,7 @@
         var legacy = global.localStorage.getItem(LEGACY_KEY);
         if (legacy !== null) {
           var lv = parseInt(legacy, 10);
-          if (lv === 1 || lv === 2) {
+          if (isValidContinue(lv, count)) {
             data.continueChapter = lv;
             data.tutorialDone = true;
           }
@@ -85,8 +103,9 @@
   function save(data) {
     try {
       if (!global.localStorage) return;
+      var count = chapterCount();
       global.localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-      if (data.continueChapter === 1 || data.continueChapter === 2) {
+      if (isValidContinue(data.continueChapter, count)) {
         global.localStorage.setItem(LEGACY_KEY, String(data.continueChapter));
       } else {
         global.localStorage.removeItem(LEGACY_KEY);
@@ -97,6 +116,7 @@
   NS.storage = {
     load: load,
     save: save,
-    defaultState: defaultState
+    defaultState: defaultState,
+    isValidContinue: isValidContinue
   };
 })(window);

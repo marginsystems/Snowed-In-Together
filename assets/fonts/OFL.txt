@@ -1,0 +1,10 @@
+Self-hosted Web Fonts License Notice
+
+1. Fraunces (fraunces-700.woff2, fraunces-900.woff2)
+   Copyright 2020 The Fraunces Project Authors (Undercase Type)
+   Licensed under the SIL Open Font License, Version 1.1 (OFL-1.1).
+
+2. Barlow & Barlow Condensed (barlow-500.woff2, barlow-600.woff2,
+   barlow-condensed-600.woff2, barlow-condensed-700.woff2)
+   Copyright 2017 The Barlow Project Authors (Jeremy Tribby)
+   Licensed under the SIL Open Font License, Version 1.1 (OFL-1.1).

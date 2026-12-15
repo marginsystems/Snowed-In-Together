@@ -12,15 +12,27 @@
     return m + ':' + (r < 10 ? '0' : '') + r;
   }
 
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
   function init() {
     var canvas = $('game');
     var saved = NS.storage.load();
     var audio = NS.createAudio();
     var renderer = NS.createRenderer(canvas);
+    var CHAPTERS = NS.CHAPTERS;
+    var STORY_TOTAL = NS.STORY.length;
+    var MAX_STARS = CHAPTERS.length * 3;
 
     var ui = {
       hud: $('hud'),
       hudStage: $('hudStage'),
+      hudBiome: $('hudBiome'),
       lanternPips: $('lanternPips'),
       warmthCluster: $('warmthCluster'),
       warmthIcon: $('warmthIcon'),
@@ -28,6 +40,7 @@
       warmthFill: $('warmthFill'),
       warmthPct: $('warmthPct'),
       stormChip: $('stormChip'),
+      windChip: $('windChip'),
       scoreBox: $('scoreBox'),
       scoreVal: $('scoreVal'),
       comboTag: $('comboTag'),
@@ -45,20 +58,22 @@
       toast: $('toast'),
       btnDash: $('btnDash'),
       btnHold: $('btnHold'),
+      btnFlare: $('btnFlare'),
       btnHint: $('btnHint'),
       dashIco: $('dashIco'),
       holdIco: $('holdIco'),
+      flareIco: $('flareIco'),
       hintIco: $('hintIco'),
       dashCdBar: $('dashCdBar'),
+      flareCdBar: $('flareCdBar'),
       hintCdBar: $('hintCdBar'),
       dpadWrap: $('dpadWrap'),
       titleModal: $('titleModal'),
-      titleEmblem: $('titleEmblem'),
       titleCosy: $('titleCosy'),
       titleBrave: $('titleBrave'),
       btnTitlePrimary: $('btnTitlePrimary'),
       btnTitleSecA: $('btnTitleSecA'),
-      btnTitleSecB: $('btnTitleSecB'),
+      btnTitleChapters: $('btnTitleChapters'),
       btnTitleControls: $('btnTitleControls'),
       btnTitleSound: $('btnTitleSound'),
       resultModal: $('resultModal'),
@@ -91,8 +106,7 @@
       coarsePointer = Boolean(global.matchMedia && global.matchMedia('(pointer: coarse)').matches);
     } catch (_e) {}
 
-    // Hydrate static SVG icons
-    ui.titleEmblem.innerHTML = icon('lantern');
+    // Hydrate HUD & drawer SVG icons (title screen icons are already pre-rendered in index.html for zero CLS)
     ui.warmthIcon.innerHTML = icon('flame');
     ui.shieldTag.innerHTML = icon('shield') + '<span>Shield</span>';
     ui.btnSettings.innerHTML = icon('settings');
@@ -101,14 +115,11 @@
     ui.btnSkipTutorial.innerHTML = icon('skip') + '<span>Skip</span>';
     ui.dashIco.innerHTML = icon('dash');
     ui.holdIco.innerHTML = icon('hands');
+    ui.flareIco.innerHTML = icon('flare');
     ui.hintIco.innerHTML = icon('hint');
-    ui.titleCosy.innerHTML = icon('cosy') + '<span>Cosy</span>';
-    ui.titleBrave.innerHTML = icon('brave') + '<span>Brave</span>';
-    ui.btnTitleControls.innerHTML = icon('controls') + '<span>Controls &amp; Settings</span>';
     ui.drawerTitle.innerHTML = icon('settings') + '<span>Controls &amp; Settings</span>';
     ui.btnCloseDrawer.innerHTML = icon('close');
 
-    // Hydrate D-Pad SVG arrows
     var dpadIcons = { up: 'arrowUp', down: 'arrowDown', left: 'arrowLeft', right: 'arrowRight' };
     document.querySelectorAll('.dpad-btn[data-dir]').forEach(function (btn) {
       btn.innerHTML = icon(dpadIcons[btn.getAttribute('data-dir')]);
@@ -125,15 +136,7 @@
       if (toastTimer) clearTimeout(toastTimer);
       toastTimer = setTimeout(function () {
         ui.toast.classList.remove('show');
-      }, 3200);
-    }
-
-    function escapeHtml(str) {
-      return String(str)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+      }, 3400);
     }
 
     var game = NS.createGame({
@@ -153,11 +156,23 @@
       }
     });
 
+    // Expose read-only runtime telemetry for automated tests
+    NS._runtime = {
+      game: game,
+      renderer: renderer
+    };
+
     function syncDpadVisibility() {
       var mode = game.state.settings.dpadMode;
       var show = mode === 'on' || (mode === 'auto' && coarsePointer);
       ui.dpadWrap.hidden = !show;
       ui.hud.classList.toggle('has-dpad', show);
+    }
+
+    function setBtnContentIfChanged(el, key, html) {
+      if (el.dataset.renderKey === key) return;
+      el.dataset.renderKey = key;
+      el.innerHTML = html;
     }
 
     function syncTitleCard() {
@@ -167,31 +182,33 @@
       ui.titleCosy.setAttribute('aria-pressed', String(cosy));
       ui.titleBrave.setAttribute('aria-pressed', String(!cosy));
 
-      ui.btnTitleSound.innerHTML =
-        icon(game.state.settings.soundOn ? 'soundOn' : 'soundOff') +
-        '<span>' + (game.state.settings.soundOn ? 'Audio On' : 'Audio Muted') + '</span>';
+      var soundKey = game.state.settings.soundOn ? 'on' : 'off';
+      if (ui.btnTitleSound.dataset.soundKey !== soundKey) {
+        ui.btnTitleSound.dataset.soundKey = soundKey;
+        if (soundKey === 'off' || ui.btnTitleSound.dataset.hydrated === '1') {
+          ui.btnTitleSound.innerHTML =
+            icon(game.state.settings.soundOn ? 'soundOn' : 'soundOff') +
+            '<span>' + (game.state.settings.soundOn ? 'Audio On' : 'Muted') + '</span>';
+        }
+        ui.btnTitleSound.dataset.hydrated = '1';
+      }
 
-      var hasContinue = saved.continueChapter === 1 || saved.continueChapter === 2;
+      var hasContinue = NS.storage.isValidContinue(saved.continueChapter, CHAPTERS.length);
       if (hasContinue) {
-        ui.btnTitlePrimary.innerHTML = icon('play') + '<span>Continue - Ch. ' + (saved.continueChapter + 1) + '</span>';
+        var chNum = saved.continueChapter + 1;
+        setBtnContentIfChanged(ui.btnTitlePrimary, 'continue-' + chNum, icon('play') + '<span>Continue Ch. ' + chNum + '</span>');
         ui.btnTitlePrimary.dataset.action = 'continue';
-        ui.btnTitleSecA.innerHTML = icon('restart') + '<span>New Game</span>';
+        setBtnContentIfChanged(ui.btnTitleSecA, 'new', icon('restart') + '<span>New Run</span>');
         ui.btnTitleSecA.dataset.action = 'new';
-        ui.btnTitleSecB.innerHTML = icon('lantern') + '<span>Tutorial</span>';
-        ui.btnTitleSecB.dataset.action = 'tutorial';
-        ui.btnTitleSecB.hidden = false;
-      } else if (!saved.tutorialDone) {
-        ui.btnTitlePrimary.innerHTML = icon('play') + '<span>Play Tutorial</span>';
-        ui.btnTitlePrimary.dataset.action = 'tutorial';
-        ui.btnTitleSecA.innerHTML = icon('skip') + '<span>Start Chapter 1</span>';
-        ui.btnTitleSecA.dataset.action = 'new';
-        ui.btnTitleSecB.hidden = true;
-      } else {
-        ui.btnTitlePrimary.innerHTML = icon('play') + '<span>Play</span>';
+      } else if (saved.tutorialDone) {
+        setBtnContentIfChanged(ui.btnTitlePrimary, 'play', icon('play') + '<span>Play Ch. 1</span>');
         ui.btnTitlePrimary.dataset.action = 'new';
-        ui.btnTitleSecA.innerHTML = icon('lantern') + '<span>Replay Tutorial</span>';
+        setBtnContentIfChanged(ui.btnTitleSecA, 'tutorial', icon('lantern') + '<span>Tutorial</span>');
         ui.btnTitleSecA.dataset.action = 'tutorial';
-        ui.btnTitleSecB.hidden = true;
+      } else {
+        // Matches pre-rendered index.html defaults verbatim -> zero DOM mutation / zero CLS!
+        ui.btnTitlePrimary.dataset.action = 'tutorial';
+        ui.btnTitleSecA.dataset.action = 'new';
       }
     }
 
@@ -221,16 +238,27 @@
     }
 
     function renderHud(g) {
-      // Stage pill
-      ui.hudStage.textContent = g.isTutorial ? 'TUTORIAL' : 'CH ' + (g.chapter + 1) + ' / 3';
+      var ch = CHAPTERS[g.chapter] || CHAPTERS[0];
+      var biome = g.biome || NS.BIOMES[0];
+      ui.hudStage.textContent = g.isTutorial ? 'TUTORIAL' : 'CH ' + (g.chapter + 1) + ' / ' + CHAPTERS.length;
+      ui.hudBiome.textContent = g.isTutorial ? 'First Steps' : biome.name;
 
-      // Lantern pips
-      var pipsHtml = '';
-      for (var i = 0; i < g.totalLights; i++) {
-        var lit = i < g.collected;
-        pipsHtml += '<span class="lantern-pip' + (lit ? ' lit' : '') + '">' + icon(lit ? 'lantern' : 'lanternOff') + '</span>';
+      // Lantern pips (compact counter for 6-8 lanterns so HUD width stays sleek)
+      var pipKey = g.collected + '/' + g.totalLights;
+      if (ui.lanternPips.dataset.pipKey !== pipKey) {
+        ui.lanternPips.dataset.pipKey = pipKey;
+        if (g.totalLights <= 5) {
+          var pipsHtml = '';
+          for (var i = 0; i < g.totalLights; i++) {
+            var lit = i < g.collected;
+            pipsHtml += '<span class="lantern-pip' + (lit ? ' lit' : '') + '">' + icon(lit ? 'lantern' : 'lanternOff') + '</span>';
+          }
+          ui.lanternPips.innerHTML = pipsHtml;
+        } else {
+          ui.lanternPips.innerHTML =
+            '<span class="lantern-compact">' + icon('lantern') + '<span>' + g.collected + ' / ' + g.totalLights + '</span></span>';
+        }
       }
-      ui.lanternPips.innerHTML = pipsHtml;
 
       // Warmth gauge
       var wPct = Math.max(0, Math.round(g.warmth));
@@ -247,8 +275,28 @@
         : g.storm < 0.84 ? 'Heavy'
         : 'Blizzard';
       var stormIcon = g.storm >= 0.84 ? 'snowflake' : 'wind';
-      ui.stormChip.innerHTML = icon(stormIcon) + '<span>' + stormLabel + '</span>';
+      if (ui.stormChip.dataset.stormKey !== stormLabel) {
+        ui.stormChip.dataset.stormKey = stormLabel;
+        ui.stormChip.innerHTML = icon(stormIcon) + '<span>' + stormLabel + '</span>';
+      }
       ui.stormChip.classList.toggle('heavy', !calm && g.storm >= 0.62);
+
+      // Wind gust / shelter indicator
+      if (!calm && (g.windPhase === 'warn' || g.windPhase === 'gust')) {
+        var wMode = g.inWindShelter ? 'sheltered' : g.windPhase;
+        ui.windChip.hidden = false;
+        ui.windChip.className = 'wind-chip ' + wMode;
+        if (ui.windChip.dataset.wMode !== wMode) {
+          ui.windChip.dataset.wMode = wMode;
+          ui.windChip.innerHTML = wMode === 'sheltered'
+            ? icon('rock') + '<span>Sheltered</span>'
+            : wMode === 'gust'
+              ? icon('wind') + '<span>Gale</span>'
+              : icon('wind') + '<span>Gust Soon</span>';
+        }
+      } else {
+        ui.windChip.hidden = true;
+      }
 
       // Score & dynamic badges
       ui.scoreBox.hidden = g.isTutorial;
@@ -263,20 +311,37 @@
       ui.shieldTag.hidden = !g.hasShield;
 
       // Audio mute & pause button icons
-      ui.btnMute.innerHTML = icon(g.settings.soundOn ? 'soundOn' : 'soundOff');
+      var muteKey = g.settings.soundOn ? 'on' : 'off';
+      if (ui.btnMute.dataset.muteKey !== muteKey) {
+        ui.btnMute.dataset.muteKey = muteKey;
+        ui.btnMute.innerHTML = icon(g.settings.soundOn ? 'soundOn' : 'soundOff');
+      }
       ui.btnMute.classList.toggle('active', !g.settings.soundOn);
-      ui.btnPause.innerHTML = icon(g.state === 'paused' ? 'play' : 'pause');
+
+      var pauseKey = g.state === 'paused' ? 'paused' : 'live';
+      if (ui.btnPause.dataset.pauseKey !== pauseKey) {
+        ui.btnPause.dataset.pauseKey = pauseKey;
+        ui.btnPause.innerHTML = icon(g.state === 'paused' ? 'play' : 'pause');
+      }
 
       // Bottom ability dock state
       ui.btnDash.disabled = g.dashCd > 0;
-      ui.dashCdBar.style.width = g.dashCd > 0 ? Math.min(100, (g.dashCd / 2.8) * 100) + '%' : '0%';
+      ui.dashCdBar.style.width = g.dashCd > 0 ? Math.min(100, (g.dashCd / 2.6) * 100) + '%' : '0%';
       ui.btnHold.classList.toggle('is-active', g.holding);
+
+      ui.btnFlare.hidden = !g.flareUnlocked;
+      if (g.flareUnlocked) {
+        ui.btnFlare.disabled = g.flareCd > 0;
+        ui.flareCdBar.style.width = g.flareCd > 0 ? Math.min(100, (g.flareCd / 7.0) * 100) + '%' : '0%';
+      }
+
       ui.btnHint.disabled = g.hintCd > 0;
       ui.hintCdBar.style.width = g.hintCd > 0 ? Math.min(100, (g.hintCd / 11) * 100) + '%' : '0%';
 
       if (g.isTutorial && g.state === 'playing') {
         renderTutorialBar({ step: g.tutorialStep });
       }
+      void ch;
     }
 
     function renderResultModal(st) {
@@ -285,12 +350,12 @@
         ui.resultEmblem.hidden = false;
         ui.resultEmblem.innerHTML = icon('cabin');
         ui.resultHeading.textContent = 'Ready for the Forest';
-        ui.resultSub.textContent = 'You know how to gather lanterns, dash past frost shadows, and warm up together.';
+        ui.resultSub.textContent = 'Ten chapters await across frozen brooks, howling ridges, and cracking lakes.';
         ui.resultQuote.hidden = true;
         ui.resultStats.hidden = true;
         ui.btnResultPrimary.innerHTML = icon('play') + '<span>Start Chapter 1</span>';
         ui.btnResultPrimary.dataset.action = 'start_ch1';
-        ui.btnResultSecondary.innerHTML = icon('restart') + '<span>Replay Tutorial</span>';
+        ui.btnResultSecondary.innerHTML = icon('restart') + '<span>Replay</span>';
         ui.btnResultSecondary.dataset.action = 'replay_tutorial';
         ui.btnResultTitle.innerHTML = icon('cabin') + '<span>Title</span>';
         ui.resultModal.hidden = false;
@@ -307,23 +372,23 @@
 
       if (st === 'finished') {
         var totalStars = game.state.levelStars.reduce(function (a, b) { return a + b; }, 0);
-        ui.resultHeading.textContent = 'Morning at the Cabin';
-        ui.resultSub.textContent = 'The storm has passed. Two gold scarves dry side by side by the hearth.';
+        ui.resultHeading.textContent = 'Hearth at Dawn';
+        ui.resultSub.textContent = 'The storm broke at sunrise. Two gold scarves dry side by side by the fire.';
         ui.resultQuote.hidden = false;
         ui.resultQuote.textContent = '"We won by not letting go."';
         ui.resultStats.innerHTML =
           '<div class="stat-cell"><span class="stat-label">Score</span><span class="stat-num">' + w.score + '</span></div>' +
-          '<div class="stat-cell"><span class="stat-label">Stars</span><span class="stat-num">' + totalStars + ' / 9</span></div>' +
-          '<div class="stat-cell"><span class="stat-label">Story</span><span class="stat-num">' + game.state.foundStory.length + ' / 12</span></div>';
+          '<div class="stat-cell"><span class="stat-label">Stars</span><span class="stat-num">' + totalStars + ' / ' + MAX_STARS + '</span></div>' +
+          '<div class="stat-cell"><span class="stat-label">Story</span><span class="stat-num">' + game.state.foundStory.length + ' / ' + STORY_TOTAL + '</span></div>';
         ui.btnResultPrimary.innerHTML = icon('play') + '<span>Play Again</span>';
         ui.btnResultPrimary.dataset.action = 'new_run';
-        ui.btnResultSecondary.innerHTML = icon('book') + '<span>Story Journal</span>';
+        ui.btnResultSecondary.innerHTML = icon('book') + '<span>Story</span>';
         ui.btnResultSecondary.dataset.action = 'open_journal';
         ui.btnResultTitle.innerHTML = icon('cabin') + '<span>Title</span>';
       } else {
-        var nextCfg = NS.CHAPTERS[w.chapter + 1];
+        var nextCfg = CHAPTERS[w.chapter + 1];
         ui.resultHeading.textContent = 'Chapter ' + (w.chapter + 1) + ' Complete';
-        ui.resultSub.textContent = nextCfg ? nextCfg.title + ': ' + nextCfg.teaser : 'Safe in the warm shelter.';
+        ui.resultSub.textContent = nextCfg ? nextCfg.shortTitle + ' - ' + nextCfg.title + ': ' + nextCfg.teaser : 'Safe in the warm shelter.';
         ui.resultQuote.hidden = true;
         ui.resultStats.innerHTML =
           '<div class="stat-cell"><span class="stat-label">Score</span><span class="stat-num">' + w.score + '</span></div>' +
@@ -367,18 +432,19 @@
       ui.tabControls.innerHTML =
         '<div class="goal-strip">' +
           '<div class="goal-tile">' + icon('lantern') + '<span>Gather Lights</span></div>' +
-          '<div class="goal-tile">' + icon('flame') + '<span>Stay Warm</span></div>' +
-          '<div class="goal-tile">' + icon('cabin') + '<span>Reach Cabin</span></div>' +
+          '<div class="goal-tile">' + icon('brazier') + '<span>Light Braziers</span></div>' +
+          '<div class="goal-tile">' + icon('cabin') + '<span>Reach Hearth</span></div>' +
         '</div>' +
         '<div class="key-list">' +
-          '<div class="key-row"><span class="key-row-label">' + icon('controls') + 'Move</span><span class="key-row-keys"><span class="keycap">WASD</span><span class="keycap">Arrows</span><span class="keycap">Drag</span></span></div>' +
-          '<div class="key-row"><span class="key-row-label">' + icon('dash') + 'Dash past shadows</span><span class="key-row-keys"><span class="keycap">Space</span></span></div>' +
-          '<div class="key-row"><span class="key-row-label">' + icon('hands') + 'Hold Hands (warm up)</span><span class="key-row-keys"><span class="keycap">E</span></span></div>' +
+          '<div class="key-row"><span class="key-row-label">' + icon('controls') + 'Move / Skate</span><span class="key-row-keys"><span class="keycap">WASD</span><span class="keycap">Arrows</span><span class="keycap">Drag</span></span></div>' +
+          '<div class="key-row"><span class="key-row-label">' + icon('dash') + 'Dash (brake on ice / cross drifts)</span><span class="key-row-keys"><span class="keycap">Space</span></span></div>' +
+          '<div class="key-row"><span class="key-row-label">' + icon('hands') + 'Hold Hands (warm up &amp; brace gale)</span><span class="key-row-keys"><span class="keycap">E</span></span></div>' +
+          '<div class="key-row"><span class="key-row-label">' + icon('flare') + 'Lantern Flare Pulse (Ch. 7+)</span><span class="key-row-keys"><span class="keycap">Q</span></span></div>' +
           '<div class="key-row"><span class="key-row-label">' + icon('hint') + 'Hint &amp; pause cold</span><span class="key-row-keys"><span class="keycap">H</span></span></div>' +
+          '<div class="key-row"><span class="key-row-label">' + icon('rock') + 'Duck behind rocks in wind gusts</span><span class="key-row-keys"><span class="keycap">Lee Side</span></span></div>' +
           '<div class="key-row"><span class="key-row-label">' + icon('pause') + 'Pause / Settings</span><span class="key-row-keys"><span class="keycap">P</span><span class="keycap">Esc</span></span></div>' +
           '<div class="key-row"><span class="key-row-label">' + icon('restart') + 'Restart chapter</span><span class="key-row-keys"><span class="keycap">R</span></span></div>' +
-          '<div class="key-row"><span class="key-row-label">' + icon('soundOn') + 'Mute audio</span><span class="key-row-keys"><span class="keycap">M</span></span></div>' +
-          '<div class="key-row"><span class="key-row-label">' + icon('fullscreen') + 'Fullscreen</span><span class="key-row-keys"><span class="keycap">F</span></span></div>' +
+          '<div class="key-row"><span class="key-row-label">' + icon('soundOn') + 'Mute / Fullscreen</span><span class="key-row-keys"><span class="keycap">M</span><span class="keycap">F</span></span></div>' +
         '</div>';
     }
 
@@ -402,7 +468,7 @@
             segBtn('clickToMove', 'true', 'On', s.clickToMove) +
             segBtn('clickToMove', 'false', 'Off', !s.clickToMove) +
           '</div></div>' +
-          '<div class="opt-row"><div class="opt-meta"><strong>Sound Effects</strong><span>Chimes, steps, wind and hearth</span></div><div class="seg">' +
+          '<div class="opt-row"><div class="opt-meta"><strong>Sound Effects</strong><span>Chimes, steps, wind, ice and hearths</span></div><div class="seg">' +
             segBtn('soundOn', 'true', 'On', s.soundOn) +
             segBtn('soundOn', 'false', 'Off', !s.soundOn) +
           '</div></div>' +
@@ -426,20 +492,22 @@
           '<span class="chapter-stars">' + (saved.tutorialDone ? icon('check', { className: 'star-on' }) : icon('play')) + '</span>' +
         '</button>';
 
-      NS.CHAPTERS.forEach(function (ch) {
+      CHAPTERS.forEach(function (ch) {
         var cur = !g.isTutorial && g.state !== 'title' && g.chapter === ch.index;
+        var biome = NS.BIOMES[ch.biome] || NS.BIOMES[0];
         html +=
           '<button type="button" class="chapter-item' + (cur ? ' current' : '') + '" data-jump="' + ch.index + '">' +
-            '<div><span class="chapter-title">' + ch.shortTitle + ' - ' + ch.title + '</span><span class="chapter-sub">' + ch.lights + ' lanterns</span></div>' +
-            '<span class="chapter-stars">' + NS.starsSvg(g.levelStars[ch.index], 3) + '</span>' +
+            '<div><span class="chapter-title">' + escapeHtml(ch.shortTitle + ' - ' + ch.title) + '</span>' +
+            '<span class="chapter-sub">' + escapeHtml(biome.name + ' · ' + ch.mechanicTag + ' · ' + ch.lights + ' lights') + '</span></div>' +
+            '<span class="chapter-stars">' + NS.starsSvg(g.levelStars[ch.index] || 0, 3) + '</span>' +
           '</button>';
       });
 
       if (g.state === 'playing' || g.state === 'paused') {
         html +=
-          '<div class="btn-row" style="margin-top:8px">' +
-            '<button type="button" class="btn-secondary" data-jump="restart">' + icon('restart') + '<span>Restart Level</span></button>' +
-            '<button type="button" class="btn-secondary" data-jump="title">' + icon('cabin') + '<span>Title Screen</span></button>' +
+          '<div class="drawer-actions">' +
+            '<button type="button" class="btn-secondary" data-jump="restart">' + icon('restart') + '<span>Restart</span></button>' +
+            '<button type="button" class="btn-secondary" data-jump="title">' + icon('cabin') + '<span>Title</span></button>' +
           '</div>';
       }
       html += '</div>';
@@ -452,9 +520,9 @@
         ? found.map(function (line) {
             return '<li>' + icon('lantern') + '<span>' + escapeHtml(line) + '</span></li>';
           }).join('')
-        : '<li class="journal-empty">' + icon('book') + '<span>Gather lanterns in the forest to reveal Maya and Rosa\'s story.</span></li>';
+        : '<li class="journal-empty">' + icon('book') + '<span>Gather lanterns across the 10 chapters to uncover Maya and Rosa\'s full journey.</span></li>';
       ui.tabJournal.innerHTML =
-        '<div class="journal-head"><span>Story moments discovered</span><strong>' + found.length + ' / 12</strong></div>' +
+        '<div class="journal-head"><span>Story moments discovered</span><strong>' + found.length + ' / ' + STORY_TOTAL + '</strong></div>' +
         '<ul class="journal-list">' + items + '</ul>';
     }
 
@@ -537,8 +605,14 @@
 
     ui.btnTitlePrimary.addEventListener('click', function () { runTitleAction(this.dataset.action); });
     ui.btnTitleSecA.addEventListener('click', function () { runTitleAction(this.dataset.action); });
-    ui.btnTitleSecB.addEventListener('click', function () { runTitleAction(this.dataset.action); });
-    ui.btnTitleControls.addEventListener('click', function () { openDrawer('controls'); });
+    ui.btnTitleChapters.addEventListener('click', function () {
+      audio.uiClick();
+      openDrawer('chapters');
+    });
+    ui.btnTitleControls.addEventListener('click', function () {
+      audio.uiClick();
+      openDrawer('controls');
+    });
     ui.btnTitleSound.addEventListener('click', function () {
       game.updateSetting('soundOn', !game.state.settings.soundOn);
       if (game.state.settings.soundOn) audio.uiClick();
@@ -564,6 +638,7 @@
 
     ui.btnDash.addEventListener('click', function () { game.tryDash(); });
     ui.btnHold.addEventListener('click', function () { game.toggleHoldHands(); });
+    ui.btnFlare.addEventListener('click', function () { game.tryFlare(); });
     ui.btnHint.addEventListener('click', function () { game.triggerHint(); });
 
     ui.btnResultPrimary.addEventListener('click', function () {
@@ -586,7 +661,6 @@
       game.returnToTitle();
     });
 
-    // Drawer interactions
     ui.btnCloseDrawer.addEventListener('click', function () { closeDrawer(true); });
     ui.btnDrawerResume.addEventListener('click', function () { closeDrawer(true); });
     ui.drawerBackdrop.addEventListener('click', function (e) {
@@ -625,7 +699,6 @@
       }
     });
 
-    // On-screen D-Pad bindings
     document.querySelectorAll('.dpad-btn[data-dir]').forEach(function (btn) {
       var dir = btn.getAttribute('data-dir');
       function down(e) {
@@ -645,7 +718,6 @@
       btn.addEventListener('contextmenu', function (e) { e.preventDefault(); });
     });
 
-    // Canvas click / drag to walk
     canvas.addEventListener('pointerdown', function (e) {
       if (e.pointerType === 'touch') {
         coarsePointer = true;
@@ -662,7 +734,6 @@
     canvas.addEventListener('pointerup', function () { game.setPointerTarget(null); });
     canvas.addEventListener('pointercancel', function () { game.setPointerTarget(null); });
 
-    // Keyboard controls (with preventDefault on arrows and space so parent frame never scrolls)
     var dirMap = {
       ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
       w: 'up', s: 'down', a: 'left', d: 'right',
@@ -696,6 +767,10 @@
       }
       if (k === 'e' && game.state.state === 'playing') {
         game.toggleHoldHands();
+        return;
+      }
+      if (k === 'q' && game.state.state === 'playing') {
+        game.tryFlare();
         return;
       }
       if (k === 'h' && game.state.state === 'playing') {
@@ -741,7 +816,6 @@
       }
     });
 
-    // Boot game loop and initial render sync after game object is assigned
     game.boot();
     syncTitleCard();
     syncDpadVisibility();

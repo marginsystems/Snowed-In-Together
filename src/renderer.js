@@ -13,10 +13,15 @@
     return 'rgb(' + r + ',' + g + ',' + b + ')';
   }
 
+  function hexToRgb(hex) {
+    var m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex || '#0a1624');
+    return m ? [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)] : [10, 22, 36];
+  }
+
   function makeRng(seed) {
     var s = seed >>> 0;
     return function () {
-      s = (s * 1103515245 + 12345) & 0x7fffffff;
+      s = (Math.imul(s, 1103515245) + 12345) & 0x7fffffff;
       return s / 0x7fffffff;
     };
   }
@@ -66,6 +71,7 @@
     var H = NS.WORLD.H;
     var START = NS.WORLD.START;
     var SHELTER = NS.WORLD.SHELTER;
+    var BL_SCALE = 0.05; // 960x540 px -> 48m x 27m for bounce-light
 
     var view = {
       width: W,
@@ -76,96 +82,234 @@
       offsetY: 0
     };
 
-    // Deterministic winter forest scenery: clearing pines + lush outer perimeter forest
-    var rng = makeRng(20261215);
-    var clearingTrees = [];
-    var borderTrees = [];
+    // Preload offline Blender 4.4.3 Cycles biome lightmaps
+    var lightmapImages = {};
+    (NS.BIOMES || []).forEach(function (b) {
+      var img = new Image();
+      img.decoding = 'async';
+      img.src = b.lightmap;
+      lightmapImages[b.id] = img;
+    });
 
-    function farEnough(x, y, pts, minDist) {
-      for (var i = 0; i < pts.length; i++) {
-        var dx = pts[i].x - x;
-        var dy = pts[i].y - y;
-        if (dx * dx + dy * dy < minDist * minDist) return false;
+    // Offscreen bounce-light irradiance field (120x68 smoothly upscaled over Cycles terrain)
+    var BL_W = 120;
+    var BL_H = 68;
+    var bounceCanvas = document.createElement('canvas');
+    bounceCanvas.width = BL_W;
+    bounceCanvas.height = BL_H;
+    var bounceCtx = bounceCanvas.getContext('2d');
+    var bounceImgData = bounceCtx.createImageData(BL_W, BL_H);
+    var bounceVolume = null;
+    var lastBakeStats = null;
+
+    function rebakeBounceField(g) {
+      var bl = NS.bounceLight;
+      if (!bl || typeof bl.bakeBounceLight !== 'function') {
+        g.bounceDirty = false;
+        return;
       }
-      return true;
-    }
+      var biome = g.biome || NS.BIOMES[0];
+      var lights = [];
 
-    // Keep start clearing, cabin yard, and main tutorial corridor clear of trees
-    var keepClear = [
-      { x: START.x, y: START.y, r: 100 },
-      { x: SHELTER.x, y: SHELTER.y, r: 112 },
-      { x: 280, y: 400, r: 78 },
-      { x: 480, y: 285, r: 85 },
-      { x: 680, y: 190, r: 82 }
-    ];
-
-    function inKeepClear(x, y) {
-      for (var i = 0; i < keepClear.length; i++) {
-        var dx = keepClear[i].x - x;
-        var dy = keepClear[i].y - y;
-        if (dx * dx + dy * dy < keepClear[i].r * keepClear[i].r) return true;
-      }
-      return false;
-    }
-
-    for (var attempt = 0; attempt < 260 && clearingTrees.length < 34; attempt++) {
-      var tx = 28 + rng() * (W - 56);
-      var ty = 46 + rng() * (H - 72);
-      if (inKeepClear(tx, ty)) continue;
-      if (!farEnough(tx, ty, clearingTrees, 68)) continue;
-      clearingTrees.push({
-        x: tx,
-        y: ty,
-        s: 0.72 + rng() * 0.56,
-        tone: rng(),
-        phase: rng() * 6.28
+      // Cabin hearth bounce light (warmer & stronger when shelter opens!)
+      var hearthPower = g.state === 'finished' ? 74 : g.shelterActive ? 54 : 26;
+      lights.push({
+        kind: 'point',
+        position: [SHELTER.x * BL_SCALE, 1.35, (SHELTER.y + 24) * BL_SCALE],
+        color: [1.0, 0.72, 0.34],
+        power: hearthPower,
+        reach: g.shelterActive ? 17 : 12
       });
-    }
-    clearingTrees.sort(function (a, b) { return a.y - b.y; });
 
-    // Outer forest frame extending cleanly outside [0..W, 0..H] for ultrawide / tall viewports
+      // Uncollected warm forest lanterns
+      for (var li = 0; li < g.lights.length; li++) {
+        var L = g.lights[li];
+        if (L.taken) continue;
+        lights.push({
+          kind: 'point',
+          position: [L.x * BL_SCALE, 0.9, L.y * BL_SCALE],
+          color: [1.0, 0.76, 0.36],
+          power: 16,
+          reach: 9.5
+        });
+      }
+
+      // Ignited Ancient Stone Braziers (strong multi-bounce golden sanctuaries!)
+      for (var bi = 0; bi < g.braziers.length; bi++) {
+        var bz = g.braziers[bi];
+        if (!bz.lit) continue;
+        lights.push({
+          kind: 'point',
+          position: [bz.x * BL_SCALE, 1.25, bz.y * BL_SCALE],
+          color: [1.0, 0.62, 0.24],
+          power: 58,
+          reach: 17.5
+        });
+      }
+
+      // Optional Golden Starlight
+      if (g.bonus) {
+        lights.push({
+          kind: 'point',
+          position: [g.bonus.x * BL_SCALE, 1.0, g.bonus.y * BL_SCALE],
+          color: [0.55, 1.0, 0.88],
+          power: 22,
+          reach: 10
+        });
+      }
+
+      // 3D blockers for trees & stone windbreaks so bounce-light casts real occluded GI shadows!
+      var blockers = [];
+      var trees = biome.trees || [];
+      for (var ti = 0; ti < trees.length; ti++) {
+        var t = trees[ti];
+        var tr = 11 * t.s * BL_SCALE;
+        blockers.push({
+          minX: t.x * BL_SCALE - tr,
+          maxX: t.x * BL_SCALE + tr,
+          minY: 0,
+          maxY: 3.4 * t.s,
+          minZ: t.y * BL_SCALE - tr,
+          maxZ: t.y * BL_SCALE + tr
+        });
+      }
+      for (var wi = 0; wi < g.windbreaks.length; wi++) {
+        var wb = g.windbreaks[wi];
+        var rx = wb.rx * 0.85 * BL_SCALE;
+        var ry = wb.ry * 0.85 * BL_SCALE;
+        blockers.push({
+          minX: wb.x * BL_SCALE - rx,
+          maxX: wb.x * BL_SCALE + rx,
+          minY: 0,
+          maxY: 2.3,
+          minZ: wb.y * BL_SCALE - ry,
+          maxZ: wb.y * BL_SCALE + ry
+        });
+      }
+
+      bounceVolume = bl.bakeBounceLight({
+        lights: lights,
+        blockers: blockers,
+        settings: {
+          bounds: { minX: 0, maxX: W * BL_SCALE, minZ: 0, maxZ: H * BL_SCALE },
+          pageMetres: 12,
+          innerCells: 8,
+          dirInnerCells: 4,
+          heights: [0.5, 1.6, 3.2, 5.4],
+          includeAutoBounce: true,
+          autoBounce: { floorAlbedo: 0.56, wallAlbedo: 0.44 }
+        }
+      });
+      lastBakeStats = bounceVolume ? bounceVolume.stats : null;
+
+      // Sample ground-plane bounce irradiance into 120x68 texture
+      var data = bounceImgData.data;
+      var idx = 0;
+      for (var y = 0; y < BL_H; y++) {
+        var wz = ((y + 0.5) / BL_H) * H * BL_SCALE;
+        for (var x = 0; x < BL_W; x++) {
+          var wx = ((x + 0.5) / BL_W) * W * BL_SCALE;
+          var s = bl.sampleBounceVolume(bounceVolume, wx, 0.55, wz, 0, 1, 0);
+          var diff = s && Array.isArray(s.diffuse) && s.diffuse.length >= 3 ? s.diffuse : null;
+          var irr = s && Array.isArray(s.irradiance) && s.irradiance.length >= 3 ? s.irradiance : null;
+          var r = (diff ? (diff[0] || 0) : 0) * 0.96 + (irr ? (irr[0] || 0) : 0) * 0.12;
+          var gr = (diff ? (diff[1] || 0) : 0) * 0.88 + (irr ? (irr[1] || 0) : 0) * 0.1;
+          var b = (diff ? (diff[2] || 0) : 0) * 0.78 + (irr ? (irr[2] || 0) : 0) * 0.08;
+          // Filmic knee keeps rich warm golden-amber hue without blowing out to white
+          r = Number.isFinite(r) && r > 0 ? r / (1 + r * 0.98) : 0;
+          gr = Number.isFinite(gr) && gr > 0 ? gr / (1 + gr * 1.05) : 0;
+          b = Number.isFinite(b) && b > 0 ? b / (1 + b * 1.12) : 0;
+          data[idx] = Math.min(255, Math.round(r * 255));
+          data[idx + 1] = Math.min(255, Math.round(gr * 255));
+          data[idx + 2] = Math.min(255, Math.round(b * 255));
+          data[idx + 3] = 255;
+          idx += 4;
+        }
+      }
+      bounceCtx.putImageData(bounceImgData, 0, 0);
+      g.bounceDirty = false;
+    }
+
+    function sampleWarmRim(wx, wy, px, py, flareFlash) {
+      var r = 0;
+      var gr = 0;
+      var b = 0;
+      var dirX = 0;
+      var dirY = 0;
+      if (bounceVolume && NS.bounceLight && typeof NS.bounceLight.sampleBounceVolume === 'function') {
+        var s = NS.bounceLight.sampleBounceVolume(bounceVolume, wx * BL_SCALE, 1.0, wy * BL_SCALE, 0, 0.85, 0.5);
+        var irr = s && Array.isArray(s.irradiance) && s.irradiance.length >= 3 ? s.irradiance : null;
+        var dir = s && Array.isArray(s.direction) && s.direction.length >= 3 ? s.direction : null;
+        if (irr) {
+          r += (Number.isFinite(irr[0]) ? irr[0] : 0) * 0.32;
+          gr += (Number.isFinite(irr[1]) ? irr[1] : 0) * 0.28;
+          b += (Number.isFinite(irr[2]) ? irr[2] : 0) * 0.22;
+        }
+        if (dir) {
+          dirX += Number.isFinite(dir[0]) ? dir[0] : 0;
+          dirY += Number.isFinite(dir[2]) ? dir[2] : 0;
+        }
+      }
+      // Contribution from Maya & Rosa's moving lantern
+      var ldx = px - wx;
+      var ldy = py - wy;
+      var ld = Math.hypot(ldx, ldy);
+      var range = 195 + flareFlash * 160;
+      if (ld < range && ld > 1) {
+        var falloff = Math.pow(1 - ld / range, 1.8) * (0.95 + flareFlash * 0.9);
+        r += falloff * 1.0;
+        gr += falloff * 0.72;
+        b += falloff * 0.34;
+        dirX += (ldx / ld) * falloff;
+        dirY += (ldy / ld) * falloff;
+      }
+      var strength = Math.min(1, Math.max(r, gr, b));
+      return { r: Math.min(1, r), g: Math.min(1, gr), b: Math.min(1, b), strength: strength, dirX: dirX, dirY: dirY };
+    }
+
+    // Deterministic perimeter trees, stars, snowfall & ambient fireflies
+    var rng = makeRng(20261215);
+    var borderTrees = [];
     for (var bi = 0; bi < 88; bi++) {
       var side = bi % 4;
       var bx, by;
-      if (side === 0) { // left
-        bx = -340 + rng() * 320;
+      if (side === 0) {
+        bx = -340 + rng() * 316;
         by = -180 + rng() * (H + 360);
-      } else if (side === 1) { // right
-        bx = W + 20 + rng() * 320;
+      } else if (side === 1) {
+        bx = W + 24 + rng() * 316;
         by = -180 + rng() * (H + 360);
-      } else if (side === 2) { // top
+      } else if (side === 2) {
         bx = -260 + rng() * (W + 520);
-        by = -220 + rng() * 205;
-      } else { // bottom
+        by = -220 + rng() * 200;
+      } else {
         bx = -260 + rng() * (W + 520);
-        by = H + 28 + rng() * 210;
+        by = H + 28 + rng() * 200;
       }
       borderTrees.push({
         x: bx,
         y: by,
-        s: 0.85 + rng() * 0.72,
+        s: 0.86 + rng() * 0.7,
         tone: rng(),
         phase: rng() * 6.28
       });
     }
     borderTrees.sort(function (a, b) { return a.y - b.y; });
 
-    // Starfield in normalized viewport space
     var stars = [];
-    for (var si = 0; si < 72; si++) {
+    for (var si = 0; si < 76; si++) {
       stars.push({
         u: rng(),
-        v: rng() * 0.44,
-        r: 0.7 + rng() * 1.4,
+        v: rng() * 0.42,
+        r: 0.7 + rng() * 1.35,
         p: rng() * 6.28,
-        sp: 0.018 + rng() * 0.032
+        sp: 0.018 + rng() * 0.03
       });
     }
 
-    // Parallax snowfall in normalized viewport space
     var flakes = [];
-    for (var fi = 0; fi < 240; fi++) {
-      var layer = fi < 95 ? 0 : fi < 185 ? 1 : 2;
+    for (var fi = 0; fi < 260; fi++) {
+      var layer = fi < 100 ? 0 : fi < 195 ? 1 : 2;
       flakes.push({
         u: rng(),
         v: rng(),
@@ -176,18 +320,6 @@
       });
     }
 
-    // Soft glowing snowdrifts inside the clearing
-    var drifts = [];
-    for (var di = 0; di < 14; di++) {
-      drifts.push({
-        x: 60 + rng() * (W - 120),
-        y: 80 + rng() * (H - 130),
-        rx: 52 + rng() * 88,
-        ry: 14 + rng() * 22
-      });
-    }
-
-    // Ambient warm fireflies/snow-sparks
     var motes = [];
     for (var mi = 0; mi < 26; mi++) {
       motes.push({
@@ -209,9 +341,10 @@
         canvas.height = Math.round(vh * dpr);
       }
 
-      var padTop = vh < 520 ? 44 : 58;
-      var padBottom = vh < 520 ? 48 : 66;
-      var padSide = vw < 520 ? 8 : 20;
+      // Full-bleed viewport framing: leave clean breathing room for top HUD and bottom dock
+      var padTop = vh < 520 ? 44 : 52;
+      var padBottom = vh < 520 ? 50 : 62;
+      var padSide = vw < 520 ? 6 : 16;
       var availW = Math.max(200, vw - padSide * 2);
       var availH = Math.max(160, vh - padTop - padBottom);
       var scale = Math.min(availW / W, availH / H);
@@ -234,16 +367,401 @@
       };
     }
 
-    function drawPineTree(x, y, s, tone, phase, storm, tick, reducedMotion) {
-      var sway = reducedMotion ? 0 : Math.sin(tick * 0.025 + phase) * (0.9 + storm * 3.2);
+    // Casts a dynamic soft shadow wedge behind an obstacle away from a live light source
+    function drawDynamicShadowWedge(ox, oy, radius, lightX, lightY, maxRange, intensity) {
+      var dx = ox - lightX;
+      var dy = oy - lightY;
+      var dist = Math.hypot(dx, dy);
+      if (dist < 14 || dist > maxRange) return;
+      var fade = (1 - dist / maxRange);
+      var alpha = Math.min(0.46, fade * fade * intensity);
+      if (alpha < 0.025) return;
+
+      var ang = Math.atan2(dy, dx);
+      var len = Math.min(148, 36 + (1 - dist / maxRange) * 95);
+      var perpX = -Math.sin(ang);
+      var perpY = Math.cos(ang);
+      var ex = ox + Math.cos(ang) * len;
+      var ey = oy + Math.sin(ang) * len;
+      var farR = radius * 1.95;
+
+      var grad = ctx.createLinearGradient(ox, oy, ex, ey);
+      grad.addColorStop(0, 'rgba(3, 8, 18, ' + alpha.toFixed(3) + ')');
+      grad.addColorStop(0.65, 'rgba(4, 10, 22, ' + (alpha * 0.42).toFixed(3) + ')');
+      grad.addColorStop(1, 'rgba(4, 10, 22, 0)');
+
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(ox + perpX * radius, oy + perpY * radius);
+      ctx.lineTo(ex + perpX * farR, ey + perpY * farR);
+      ctx.lineTo(ex - perpX * farR, ey - perpY * farR);
+      ctx.lineTo(ox - perpX * radius, oy - perpY * radius);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    function drawSnowDrifts(g) {
+      for (var i = 0; i < g.drifts.length; i++) {
+        var d = g.drifts[i];
+        ctx.save();
+        ctx.translate(d.x, d.y);
+
+        // Soft pillow mound shadow & snowy rim
+        ctx.scale(1, d.ry / d.rx);
+        var grad = ctx.createRadialGradient(-d.rx * 0.16, -d.rx * 0.18, d.rx * 0.08, 0, 0, d.rx);
+        grad.addColorStop(0, 'rgba(224, 240, 255, 0.24)');
+        grad.addColorStop(0.55, 'rgba(182, 214, 242, 0.14)');
+        grad.addColorStop(0.88, 'rgba(130, 174, 214, 0.06)');
+        grad.addColorStop(1, 'rgba(130, 174, 214, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(0, 0, d.rx, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Crisp sastrugi wind-carved crest lines
+        ctx.strokeStyle = 'rgba(232, 246, 255, 0.28)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(0, 0, d.rx * 0.62, Math.PI * 1.12, Math.PI * 1.88);
+        ctx.stroke();
+
+        ctx.strokeStyle = 'rgba(190, 224, 248, 0.18)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(0, d.rx * 0.16, d.rx * 0.42, Math.PI * 1.18, Math.PI * 1.82);
+        ctx.stroke();
+
+        ctx.restore();
+      }
+    }
+
+    function drawIceZones(g) {
+      var tick = g.tick;
+      for (var i = 0; i < g.iceZones.length; i++) {
+        var iz = g.iceZones[i];
+        ctx.save();
+        ctx.translate(iz.x, iz.y);
+
+        if (iz.broken > 0) {
+          // Dark frigid water hole with floating shattered ice shards + refreeze edge
+          ctx.beginPath();
+          ctx.ellipse(0, 0, iz.rx * 0.94, iz.ry * 0.94, 0, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(4, 16, 30, 0.88)';
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(164, 224, 252, 0.65)';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([7, 5]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Floating ice chunks
+          ctx.fillStyle = 'rgba(182, 232, 255, 0.55)';
+          for (var sh = 0; sh < 5; sh++) {
+            var sa = sh * 1.25 + tick * 0.008;
+            var sx = Math.cos(sa) * iz.rx * 0.45;
+            var sy = Math.sin(sa) * iz.ry * 0.45;
+            ctx.beginPath();
+            ctx.moveTo(sx - 8, sy - 3);
+            ctx.lineTo(sx + 6, sy - 6);
+            ctx.lineTo(sx + 9, sy + 4);
+            ctx.lineTo(sx - 5, sy + 5);
+            ctx.closePath();
+            ctx.fill();
+          }
+          ctx.restore();
+          continue;
+        }
+
+        // Specular moonlight & lantern reflection sheen inside frozen ice basin
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(0, 0, iz.rx * 0.96, iz.ry * 0.96, 0, 0, Math.PI * 2);
+        ctx.clip();
+
+        // Subtle reflective ice sheen moving with player lantern
+        var gx = Math.max(-iz.rx * 0.7, Math.min(iz.rx * 0.7, (g.player.x - iz.x) * 0.42));
+        var gy = Math.max(-iz.ry * 0.7, Math.min(iz.ry * 0.7, (g.player.y - iz.y) * 0.42));
+        var glint = ctx.createRadialGradient(gx, gy, 4, gx, gy, Math.max(iz.rx, iz.ry) * 0.95);
+        glint.addColorStop(0, 'rgba(255, 228, 152, 0.24)');
+        glint.addColorStop(0.45, iz.thin ? 'rgba(116, 222, 255, 0.16)' : 'rgba(90, 186, 240, 0.12)');
+        glint.addColorStop(1, 'rgba(30, 80, 128, 0)');
+        ctx.fillStyle = glint;
+        ctx.fillRect(-iz.rx, -iz.ry, iz.rx * 2, iz.ry * 2);
+
+        // Diagonal icy specular highlight bands
+        ctx.strokeStyle = iz.thin ? 'rgba(184, 240, 255, 0.24)' : 'rgba(170, 224, 255, 0.18)';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(-iz.rx * 0.65, -iz.ry * 0.35);
+        ctx.lineTo(-iz.rx * 0.15, iz.ry * 0.45);
+        ctx.moveTo(iz.rx * 0.05, -iz.ry * 0.55);
+        ctx.lineTo(iz.rx * 0.52, iz.ry * 0.25);
+        ctx.stroke();
+
+        // Thin-ice warning crystalline cracks (grow dramatically as player lingers!)
+        if (iz.thin) {
+          var crackFrac = Math.min(1, iz.crack / 1.15);
+          var baseAlpha = 0.26 + crackFrac * 0.72;
+          ctx.strokeStyle = crackFrac > 0.45
+            ? 'rgba(220, 248, 255, ' + baseAlpha.toFixed(2) + ')'
+            : 'rgba(148, 224, 255, ' + baseAlpha.toFixed(2) + ')';
+          ctx.lineWidth = 1.1 + crackFrac * 1.6;
+          var branches = crackFrac > 0.5 ? 7 : 4;
+          for (var cb = 0; cb < branches; cb++) {
+            var ca = cb * (Math.PI * 2 / branches) + 0.4;
+            var clen = (0.34 + crackFrac * 0.56);
+            ctx.beginPath();
+            ctx.moveTo(0, 0);
+            ctx.lineTo(Math.cos(ca) * iz.rx * clen * 0.52, Math.sin(ca) * iz.ry * clen * 0.52);
+            ctx.lineTo(Math.cos(ca + 0.22) * iz.rx * clen, Math.sin(ca + 0.22) * iz.ry * clen);
+            ctx.stroke();
+          }
+          if (crackFrac > 0.25) {
+            ctx.fillStyle = 'rgba(196, 244, 255, ' + (crackFrac * 0.22 * (0.7 + 0.3 * Math.sin(tick * 0.35))).toFixed(2) + ')';
+            ctx.fillRect(-iz.rx, -iz.ry, iz.rx * 2, iz.ry * 2);
+          }
+        }
+        ctx.restore();
+
+        // Crisp frosted shoreline edge
+        ctx.strokeStyle = iz.thin ? 'rgba(154, 232, 255, 0.5)' : 'rgba(164, 214, 248, 0.34)';
+        ctx.lineWidth = iz.thin ? 1.6 : 1.2;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, iz.rx * 0.96, iz.ry * 0.96, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.restore();
+      }
+    }
+
+    function drawWindbreakRock(wb, g) {
+      var x = wb.x;
+      var y = wb.y;
+      var rx = wb.rx;
+      var ry = wb.ry;
+      var rim = sampleWarmRim(x, y, g.player.x, g.player.y, g.flareFlash);
+
+      ctx.save();
+      ctx.translate(x, y);
+
+      // Wind lee-shelter indicator arc during warning / active gust!
+      if (g.windPhase === 'warn' || g.windPhase === 'gust') {
+        var wang = Math.atan2(g.windDirY, g.windDirX);
+        var shelterAlpha = g.windPhase === 'gust' ? 0.58 : 0.32;
+        var sx = Math.cos(wang) * (rx + 18);
+        var sy = Math.sin(wang) * (ry + 16);
+        var sg = ctx.createRadialGradient(sx, sy, 4, sx, sy, 42);
+        sg.addColorStop(0, 'rgba(72, 218, 198, ' + (shelterAlpha * 0.38).toFixed(2) + ')');
+        sg.addColorStop(1, 'rgba(72, 218, 198, 0)');
+        ctx.fillStyle = sg;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 42, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = 'rgba(104, 236, 216, ' + shelterAlpha.toFixed(2) + ')';
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.arc(0, 0, Math.max(rx, ry) + 12, wang - 0.85, wang + 0.85);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Ground contact shadow
+      ctx.fillStyle = 'rgba(3, 9, 18, 0.44)';
+      ctx.beginPath();
+      ctx.ellipse(2, ry * 0.36, rx * 1.06, ry * 0.72, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Faceted Nordic slate granite boulder body
+      ctx.beginPath();
+      ctx.moveTo(-rx, ry * 0.25);
+      ctx.lineTo(-rx * 0.78, -ry * 0.82);
+      ctx.lineTo(-rx * 0.14, -ry * 1.18);
+      ctx.lineTo(rx * 0.56, -ry * 0.88);
+      ctx.lineTo(rx, ry * 0.18);
+      ctx.lineTo(rx * 0.54, ry * 0.65);
+      ctx.lineTo(-rx * 0.56, ry * 0.68);
+      ctx.closePath();
+
+      var rockGrad = ctx.createLinearGradient(-rx, -ry, rx, ry);
+      rockGrad.addColorStop(0, '#46586e');
+      rockGrad.addColorStop(0.5, '#2b394c');
+      rockGrad.addColorStop(1, '#182230');
+      ctx.fillStyle = rockGrad;
+      ctx.fill();
+
+      // Chiseled dark right bevel
+      ctx.fillStyle = 'rgba(10, 16, 26, 0.44)';
+      ctx.beginPath();
+      ctx.moveTo(-rx * 0.14, -ry * 1.18);
+      ctx.lineTo(rx * 0.56, -ry * 0.88);
+      ctx.lineTo(rx, ry * 0.18);
+      ctx.lineTo(rx * 0.54, ry * 0.65);
+      ctx.lineTo(0, ry * 0.18);
+      ctx.closePath();
+      ctx.fill();
+
+      // Thick wind-swept snow cap on crown
+      ctx.fillStyle = 'rgba(224, 240, 252, 0.88)';
+      ctx.beginPath();
+      ctx.moveTo(-rx * 0.78, -ry * 0.82);
+      ctx.lineTo(-rx * 0.14, -ry * 1.18);
+      ctx.lineTo(rx * 0.56, -ry * 0.88);
+      ctx.quadraticCurveTo(rx * 0.22, -ry * 0.44, -rx * 0.16, -ry * 0.58);
+      ctx.quadraticCurveTo(-rx * 0.52, -ry * 0.42, -rx * 0.78, -ry * 0.82);
+      ctx.closePath();
+      ctx.fill();
+
+      // Physically sampled warm bounce-light / lantern directional rim glow!
+      if (rim.strength > 0.06) {
+        var rimAlpha = Math.min(0.85, rim.strength * 0.82);
+        ctx.strokeStyle = 'rgba(255, 206, 118, ' + rimAlpha.toFixed(2) + ')';
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        var rAng = Math.atan2(rim.dirY, rim.dirX);
+        ctx.ellipse(0, -ry * 0.15, rx * 0.92, ry * 0.84, 0, rAng - 1.1, rAng + 1.1);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+
+    function drawBrazier(bz, g) {
+      var x = bz.x;
+      var y = bz.y;
+      var tick = g.tick;
+
+      ctx.save();
+      ctx.translate(x, y);
+
+      if (bz.lit) {
+        // Warm hearth sanctuary radius ring (shows safe zone where shadows cannot enter!)
+        var pulse = 1 + Math.sin(tick * 0.08 + x) * 0.03;
+        var aura = ctx.createRadialGradient(0, 0, 12, 0, 0, 114 * pulse);
+        aura.addColorStop(0, 'rgba(255, 198, 92, 0.42)');
+        aura.addColorStop(0.52, 'rgba(255, 146, 52, 0.14)');
+        aura.addColorStop(1, 'rgba(255, 146, 52, 0)');
+        ctx.fillStyle = aura;
+        ctx.beginPath();
+        ctx.arc(0, 0, 114 * pulse, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = 'rgba(255, 202, 102, 0.24)';
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([6, 6]);
+        ctx.beginPath();
+        ctx.arc(0, 0, 106, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (bz.litFlash > 0) {
+          ctx.strokeStyle = 'rgba(255, 232, 152, ' + (bz.litFlash * 0.85).toFixed(2) + ')';
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.arc(0, 0, 24 + (1 - bz.litFlash) * 96, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      } else {
+        // Unlit brazier faint inviting cold ring
+        ctx.strokeStyle = 'rgba(255, 214, 126, ' + (0.2 + 0.12 * Math.sin(tick * 0.07)).toFixed(2) + ')';
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([4, 5]);
+        ctx.beginPath();
+        ctx.arc(0, 2, 26, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Ground shadow
+      ctx.fillStyle = 'rgba(4, 10, 18, 0.46)';
+      ctx.beginPath();
+      ctx.ellipse(0, 14, 18, 5.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Iron tripod legs & carved stone fire basin
+      ctx.strokeStyle = '#2c333c';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-9, 6);
+      ctx.lineTo(-13, 14);
+      ctx.moveTo(9, 6);
+      ctx.lineTo(13, 14);
+      ctx.moveTo(0, 7);
+      ctx.lineTo(0, 15);
+      ctx.stroke();
+
+      ctx.fillStyle = '#36404d';
+      ctx.beginPath();
+      ctx.moveTo(-15, -2);
+      ctx.lineTo(15, -2);
+      ctx.lineTo(11, 8);
+      ctx.lineTo(-11, 8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = bz.lit ? '#f2b844' : '#617184';
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+
+      // Charred logs inside basin
+      ctx.fillStyle = '#251a12';
+      ctx.fillRect(-10, -4, 20, 4);
+
+      if (bz.lit) {
+        // Animated layered roaring hearth flame + rising sparks
+        var sway = Math.sin(tick * 0.22 + x) * 2.2;
+        ctx.fillStyle = '#ff7b24';
+        ctx.beginPath();
+        ctx.moveTo(-10, -3);
+        ctx.quadraticCurveTo(-8, -16, sway, -27 - Math.sin(tick * 0.3) * 3);
+        ctx.quadraticCurveTo(9, -15, 10, -3);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = '#ffd862';
+        ctx.beginPath();
+        ctx.moveTo(-6, -3);
+        ctx.quadraticCurveTo(-4, -12, sway * 0.6, -19);
+        ctx.quadraticCurveTo(5, -12, 6, -3);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = '#fff9df';
+        ctx.beginPath();
+        ctx.arc(0, -6.5, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+
+        for (var e = 0; e < 3; e++) {
+          var ep = ((tick * 0.024) + e * 0.33 + x * 0.01) % 1;
+          ctx.fillStyle = 'rgba(255, 220, 120, ' + ((1 - ep) * 0.88).toFixed(2) + ')';
+          ctx.beginPath();
+          ctx.arc(Math.sin(ep * 7 + e) * 7, -14 - ep * 28, 1.8 * (1 - ep * 0.5), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        // Tiny glowing coal ember hint
+        ctx.fillStyle = 'rgba(255, 152, 62, ' + (0.45 + 0.3 * Math.sin(tick * 0.1)).toFixed(2) + ')';
+        ctx.beginPath();
+        ctx.arc(0, -3, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    function drawPineTree(x, y, s, tone, phase, storm, tick, reducedMotion, g) {
+      var gustLean = (g && g.windPhase === 'gust') ? g.windDirX * g.windStrength * 5.2 : 0;
+      var sway = reducedMotion ? 0 : (Math.sin(tick * 0.025 + phase) * (0.9 + storm * 3.0) + gustLean);
+      var rim = g ? sampleWarmRim(x, y, g.player.x, g.player.y, g.flareFlash) : null;
+
       ctx.save();
       ctx.translate(x, y);
       ctx.scale(s, s);
 
-      // Soft snow ground shadow
-      ctx.fillStyle = 'rgba(4, 12, 18, 0.34)';
+      // Subtle trunk base AO (Cycles already paints the long blue shadow!)
+      ctx.fillStyle = 'rgba(4, 11, 20, 0.34)';
       ctx.beginPath();
-      ctx.ellipse(3, 3, 21, 5.5, 0, 0, Math.PI * 2);
+      ctx.ellipse(2, 3, 18, 4.8, 0, 0, Math.PI * 2);
       ctx.fill();
 
       // Trunk
@@ -264,7 +782,6 @@
       ctx.closePath();
       ctx.fill();
 
-      // Left moonlit bough highlight
       ctx.fillStyle = litLeaf;
       ctx.beginPath();
       ctx.moveTo(sway * 0.25, -26);
@@ -307,7 +824,7 @@
       ctx.closePath();
       ctx.fill();
 
-      // Sculpted snow caps on each bough tier
+      // Sculpted snow caps
       ctx.fillStyle = 'rgba(225, 240, 250, 0.88)';
       ctx.beginPath();
       ctx.moveTo(sway, -57);
@@ -338,6 +855,22 @@
       ctx.closePath();
       ctx.fill();
 
+      // Warm directional bounce-light rim highlight on pine boughs facing braziers/lanterns!
+      if (rim && rim.strength > 0.08) {
+        var sideSign = rim.dirX >= 0 ? 1 : -1;
+        var a = Math.min(0.62, rim.strength * 0.65);
+        ctx.strokeStyle = 'rgba(255, 206, 114, ' + a.toFixed(2) + ')';
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        ctx.moveTo(sway, -57);
+        ctx.lineTo(sideSign * 12.5, -31);
+        ctx.moveTo(sway * 0.6, -42);
+        ctx.lineTo(sideSign * 18, -14);
+        ctx.moveTo(sway * 0.25, -26);
+        ctx.lineTo(sideSign * 22, 1);
+        ctx.stroke();
+      }
+
       ctx.restore();
     }
 
@@ -352,9 +885,9 @@
 
       // Snow glow halo around cabin
       var pulse = 1 + Math.sin(tick * 0.06) * 0.05;
-      var haloR = finished ? 150 : active ? 105 * pulse : 66;
+      var haloR = finished ? 156 : active ? 112 * pulse : 68;
       var halo = ctx.createRadialGradient(x, y + 12, 8, x, y + 12, haloR);
-      halo.addColorStop(0, finished ? 'rgba(255, 210, 110, 0.65)' : active ? 'rgba(255, 206, 98, 0.52)' : 'rgba(255, 196, 92, 0.24)');
+      halo.addColorStop(0, finished ? 'rgba(255, 210, 110, 0.66)' : active ? 'rgba(255, 206, 98, 0.54)' : 'rgba(255, 196, 92, 0.24)');
       halo.addColorStop(0.55, active || finished ? 'rgba(255, 180, 74, 0.16)' : 'rgba(255, 180, 74, 0.05)');
       halo.addColorStop(1, 'rgba(255, 180, 74, 0)');
       ctx.fillStyle = halo;
@@ -397,14 +930,12 @@
       ctx.fillRect(x + 21, y - 39, 5, 20);
       ctx.fillStyle = '#6c7985';
       ctx.fillRect(x + 13.5, y - 41, 14, 3.5);
-      // Chimney snow cap
       ctx.fillStyle = '#ddebf4';
       ctx.fillRect(x + 14, y - 42.5, 13, 2.2);
 
       // Horizontal log walls
       ctx.fillStyle = '#6c472d';
       ctx.fillRect(x - 34, y - 9, 68, 41);
-      // Subtle log ridges + notched ends
       for (var row = 0; row < 6; row++) {
         var ly = y - 8 + row * 6.8;
         ctx.fillStyle = row % 2 === 0 ? '#785033' : '#644128';
@@ -412,14 +943,13 @@
         ctx.fillStyle = 'rgba(32, 18, 10, 0.35)';
         ctx.fillRect(x - 35.5, ly + 5.2, 71, 1.4);
       }
-      // Roof shadow under eaves
       ctx.fillStyle = 'rgba(22, 12, 6, 0.45)';
       ctx.fillRect(x - 34, y - 9, 68, 6);
 
-      // Doorway warm light spill on snow when active
+      // Doorway warm light spill
       if (active || finished) {
         var spill = ctx.createLinearGradient(x, y + 29, x, y + 58);
-        spill.addColorStop(0, 'rgba(255, 212, 110, 0.45)');
+        spill.addColorStop(0, 'rgba(255, 212, 110, 0.48)');
         spill.addColorStop(1, 'rgba(255, 212, 110, 0)');
         ctx.fillStyle = spill;
         ctx.beginPath();
@@ -433,12 +963,11 @@
 
       // Cabin door
       ctx.fillStyle = active || finished ? '#b87628' : '#4a2e1a';
-      drawRoundedRect(ctx, x - 8, y + 4, 16, 28, 2);
+      drawRoundedRect(ctx, x - 8, y + 4, 16, 28, 1);
       ctx.fill();
       ctx.strokeStyle = '#331f12';
       ctx.lineWidth = 1.4;
       ctx.stroke();
-      // Door planks & handle
       ctx.strokeStyle = 'rgba(42, 24, 12, 0.45)';
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -452,7 +981,7 @@
       ctx.arc(x + 4.5, y + 18.5, 1.8, 0, Math.PI * 2);
       ctx.fill();
 
-      // Porch lantern beside door
+      // Porch lantern
       var porchGlow = active || finished ? 0.9 : 0.45;
       ctx.fillStyle = 'rgba(255, 215, 110, ' + (porchGlow * 0.45).toFixed(2) + ')';
       ctx.beginPath();
@@ -467,7 +996,6 @@
         ? 'rgba(255, 216, 108, ' + winFlicker.toFixed(2) + ')'
         : 'rgba(245, 186, 78, 0.58)';
       [x - 27, x + 14].forEach(function (wx) {
-        // Window light glow
         var wg = ctx.createRadialGradient(wx + 6.5, y + 9, 2, wx + 6.5, y + 9, 20);
         wg.addColorStop(0, active || finished ? 'rgba(255, 212, 102, 0.4)' : 'rgba(255, 196, 86, 0.18)');
         wg.addColorStop(1, 'rgba(255, 196, 86, 0)');
@@ -481,19 +1009,17 @@
         ctx.strokeStyle = '#382214';
         ctx.lineWidth = 1.6;
         ctx.strokeRect(wx, y + 3, 13, 12);
-        // Crossbars
         ctx.beginPath();
         ctx.moveTo(wx + 6.5, y + 3);
         ctx.lineTo(wx + 6.5, y + 15);
         ctx.moveTo(wx, y + 9);
         ctx.lineTo(wx + 13, y + 9);
         ctx.stroke();
-        // Snow sill
         ctx.fillStyle = '#dfedf7';
         ctx.fillRect(wx - 1.5, y + 14.5, 16, 2.4);
       });
 
-      // Pitched timber roof
+      // Pitched timber roof + snow blanket
       ctx.fillStyle = '#3b281c';
       ctx.beginPath();
       ctx.moveTo(x - 42, y - 8);
@@ -502,7 +1028,6 @@
       ctx.closePath();
       ctx.fill();
 
-      // Thick sculpted snow blanket on roof
       ctx.fillStyle = '#e7f2f9';
       ctx.beginPath();
       ctx.moveTo(x - 44, y - 7);
@@ -515,7 +1040,6 @@
       ctx.closePath();
       ctx.fill();
 
-      // Roof snow shadow tint
       ctx.fillStyle = 'rgba(130, 175, 205, 0.35)';
       ctx.beginPath();
       ctx.moveTo(x, y - 39);
@@ -525,7 +1049,7 @@
       ctx.closePath();
       ctx.fill();
 
-      // Delicate icicles under eaves
+      // Icicles
       ctx.fillStyle = 'rgba(205, 236, 252, 0.72)';
       [-34, -24, -15, 16, 25, 34].forEach(function (ix, idx) {
         var ilen = 4.5 + (idx % 3) * 2.2;
@@ -544,16 +1068,14 @@
       ctx.ellipse(x + 24, y + 32, 16, 4.2, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Ending cozy silhouettes inside windows
+      // Ending silhouettes inside windows
       if (finished) {
-        // Maya in left window
         ctx.fillStyle = '#3b2416';
         ctx.beginPath();
         ctx.arc(x - 20.5, y + 10, 3.6, 0, Math.PI * 2);
         ctx.arc(x - 23.4, y + 7.2, 1.8, 0, Math.PI * 2);
         ctx.arc(x - 17.6, y + 7.2, 1.8, 0, Math.PI * 2);
         ctx.fill();
-        // Rosa in right window
         ctx.fillStyle = '#4e2618';
         ctx.beginPath();
         ctx.arc(x + 20.5, y + 10.2, 3.6, 0, Math.PI * 2);
@@ -562,23 +1084,22 @@
         ctx.beginPath();
         ctx.arc(x + 20.5, y + 7.6, 3.8, Math.PI, Math.PI * 2);
         ctx.fill();
-        // Warm vector heart above doorway
         ctx.fillStyle = '#ff8a96';
         drawHeartShape(ctx, x, y - 16 + Math.sin(tick * 0.08) * 1.5, 5.5);
         ctx.fill();
       }
 
-      // Crisp clean label badge above shelter
+      // Sharp architectural shelter tag
       var label = active ? 'SHELTER OPEN' : 'SHELTER';
-      ctx.font = '700 10px system-ui, -apple-system, sans-serif';
+      ctx.font = '700 11px "Barlow Condensed", sans-serif';
       var tw = ctx.measureText(label).width + 14;
-      drawRoundedRect(ctx, x - tw / 2, y - 59, tw, 17, 3);
-      ctx.fillStyle = active ? 'rgba(240, 180, 41, 0.94)' : 'rgba(13, 27, 38, 0.8)';
+      drawRoundedRect(ctx, x - tw / 2, y - 59, tw, 17, 1.5);
+      ctx.fillStyle = active ? 'rgba(240, 178, 46, 0.96)' : 'rgba(8, 17, 28, 0.84)';
       ctx.fill();
-      ctx.strokeStyle = active ? 'rgba(255, 240, 185, 0.9)' : 'rgba(195, 220, 235, 0.25)';
+      ctx.strokeStyle = active ? 'rgba(255, 240, 185, 0.9)' : 'rgba(195, 220, 235, 0.22)';
       ctx.lineWidth = 1;
       ctx.stroke();
-      ctx.fillStyle = active ? '#1c1406' : '#d8e4ec';
+      ctx.fillStyle = active ? '#181004' : '#d8e4ec';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(label, x, y - 50.5);
@@ -594,18 +1115,16 @@
       ctx.save();
       ctx.translate(x, y);
 
-      // Warm volumetric glow on snow
-      var haloR = (isFocus ? 52 : 38) * pulse;
+      var haloR = (isFocus ? 56 : 42) * pulse;
       var lg = ctx.createRadialGradient(0, -2, 2, 0, -2, haloR);
-      lg.addColorStop(0, 'rgba(255, 232, 148, 0.92)');
-      lg.addColorStop(0.32, 'rgba(248, 188, 62, 0.42)');
+      lg.addColorStop(0, 'rgba(255, 234, 152, 0.94)');
+      lg.addColorStop(0.35, 'rgba(248, 188, 62, 0.44)');
       lg.addColorStop(1, 'rgba(248, 188, 62, 0)');
       ctx.fillStyle = lg;
       ctx.beginPath();
       ctx.arc(0, -2, haloR, 0, Math.PI * 2);
       ctx.fill();
 
-      // Ground snow shadow + little wooden post stump
       ctx.fillStyle = 'rgba(8, 16, 22, 0.35)';
       ctx.beginPath();
       ctx.ellipse(0, 14, 11, 3.4, 0, 0, Math.PI * 2);
@@ -613,11 +1132,9 @@
       ctx.fillStyle = '#4a301e';
       ctx.fillRect(-2.5, 4, 5, 10);
 
-      // Brass lantern base
       ctx.fillStyle = '#6e4914';
       ctx.fillRect(-7.5, 4, 15, 2.8);
 
-      // Lantern glass body
       var glassGrad = ctx.createRadialGradient(0, -2.5, 1, 0, -2.5, 9);
       glassGrad.addColorStop(0, '#fffce6');
       glassGrad.addColorStop(0.55, '#ffd76b');
@@ -631,7 +1148,6 @@
       ctx.closePath();
       ctx.fill();
 
-      // Inner flame teardrop
       var fSway = Math.sin(tick * 0.18 + L.p) * 0.7;
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
@@ -640,7 +1156,6 @@
       ctx.quadraticCurveTo(-3.2, -2, fSway, -6.4);
       ctx.fill();
 
-      // Brass frame bars + cap + hanging ring
       ctx.strokeStyle = '#4c300b';
       ctx.lineWidth = 1.4;
       ctx.beginPath();
@@ -666,7 +1181,6 @@
       ctx.arc(0, -15.5, 2.8, Math.PI, Math.PI * 2);
       ctx.stroke();
 
-      // Rising warm ember sparks
       for (var ei = 0; ei < 2; ei++) {
         var ep = ((tick * 0.018) + L.p + ei * 0.5) % 1;
         ctx.fillStyle = 'rgba(255, 224, 128, ' + ((1 - ep) * 0.8).toFixed(2) + ')';
@@ -675,7 +1189,6 @@
         ctx.fill();
       }
 
-      // First / Tutorial highlight ring
       if (isFocus) {
         ctx.strokeStyle = 'rgba(255, 226, 130, ' + (0.48 + 0.32 * Math.sin(tick * 0.09)).toFixed(2) + ')';
         ctx.lineWidth = 2;
@@ -701,8 +1214,7 @@
       ctx.arc(0, 0, 40 * bp, 0, Math.PI * 2);
       ctx.fill();
 
-      // Radial timer arc
-      var frac = Math.max(0, Math.min(1, bonusTimer / 7));
+      var frac = Math.max(0, Math.min(1, bonusTimer / 7.5));
       ctx.strokeStyle = 'rgba(255, 235, 160, 0.3)';
       ctx.lineWidth = 2.4;
       ctx.beginPath();
@@ -714,7 +1226,6 @@
       ctx.arc(0, 0, 21, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac);
       ctx.stroke();
 
-      // Rotating faceted 8-point starlight
       ctx.save();
       ctx.rotate(tick * 0.03);
       drawStarShape(ctx, 0, 0, 12.5 * bp, 5.2 * bp, 4);
@@ -730,11 +1241,40 @@
 
     function drawShadow(s, tick) {
       ctx.save();
+      var isBanished = s.banished > 0;
+      if (isBanished) {
+        ctx.globalAlpha = 0.28 + 0.12 * Math.sin(tick * 0.3);
+      }
 
-      // Fair, readable patrol track
-      if (!s.chaser) {
+      // Stalker directional sight cone (purple-cyan scanning beam, crimson when locked!)
+      if (s.stalker && !isBanished) {
+        var coneR = 166;
+        var halfA = 0.78;
+        var alert = s.alert > 0;
+        var cg = ctx.createRadialGradient(s.x, s.y, 12, s.x, s.y, coneR);
+        cg.addColorStop(0, alert ? 'rgba(232, 88, 152, 0.34)' : 'rgba(156, 118, 255, 0.22)');
+        cg.addColorStop(1, 'rgba(156, 118, 255, 0)');
+        ctx.fillStyle = cg;
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y);
+        ctx.arc(s.x, s.y, coneR, s.angle - halfA, s.angle + halfA);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.strokeStyle = alert ? 'rgba(255, 118, 170, 0.45)' : 'rgba(176, 146, 255, 0.26)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y);
+        ctx.lineTo(s.x + Math.cos(s.angle - halfA) * coneR, s.y + Math.sin(s.angle - halfA) * coneR);
+        ctx.moveTo(s.x, s.y);
+        ctx.lineTo(s.x + Math.cos(s.angle + halfA) * coneR, s.y + Math.sin(s.angle + halfA) * coneR);
+        ctx.stroke();
+      }
+
+      // Patrol track
+      if (!s.chaser && !s.stalker) {
         ctx.strokeStyle = 'rgba(155, 205, 238, 0.24)';
-        ctx.lineWidth = 2.2;
+        ctx.lineWidth = 2.0;
         ctx.setLineDash([5, 7]);
         ctx.beginPath();
         if (s.horiz) {
@@ -747,7 +1287,6 @@
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // Endpoints
         ctx.fillStyle = 'rgba(155, 205, 238, 0.36)';
         if (s.horiz) {
           ctx.beginPath();
@@ -765,33 +1304,35 @@
       var wob = Math.sin(tick * 0.08 + s.x * 0.05) * 2.4;
       ctx.translate(s.x, s.y);
 
-      // Swirling frost aura on ground
       var aura = ctx.createRadialGradient(0, 6, 4, 0, 6, s.r + 14);
-      aura.addColorStop(0, s.chaser ? 'rgba(128, 30, 64, 0.45)' : 'rgba(26, 48, 78, 0.42)');
+      aura.addColorStop(0, s.stalker ? 'rgba(116, 46, 168, 0.48)' : s.chaser ? 'rgba(128, 30, 64, 0.45)' : 'rgba(26, 48, 78, 0.42)');
       aura.addColorStop(1, 'rgba(18, 30, 50, 0)');
       ctx.fillStyle = aura;
       ctx.beginPath();
       ctx.arc(0, 6, s.r + 14, 0, Math.PI * 2);
       ctx.fill();
 
-      // Ground shadow
       ctx.fillStyle = 'rgba(4, 10, 16, 0.42)';
       ctx.beginPath();
       ctx.ellipse(0, 20, s.r * 0.82, 5.5, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Chaser danger ring
-      if (s.chaser) {
-        ctx.strokeStyle = 'rgba(235, 104, 86, ' + (0.4 + 0.25 * Math.sin(tick * 0.1)).toFixed(2) + ')';
+      if (s.chaser || (s.stalker && s.alert > 0)) {
+        ctx.strokeStyle = s.stalker
+          ? 'rgba(210, 126, 255, ' + (0.45 + 0.25 * Math.sin(tick * 0.14)).toFixed(2) + ')'
+          : 'rgba(235, 104, 86, ' + (0.4 + 0.25 * Math.sin(tick * 0.1)).toFixed(2) + ')';
         ctx.lineWidth = 1.8;
         ctx.beginPath();
         ctx.arc(0, wob * 0.3, s.r + 5 + Math.sin(tick * 0.1) * 1.8, 0, Math.PI * 2);
         ctx.stroke();
       }
 
-      // Swirling misty cloak body
       var bodyGrad = ctx.createRadialGradient(-4, -6 + wob * 0.3, 3, 0, wob * 0.3, s.r + 4);
-      if (s.chaser) {
+      if (s.stalker) {
+        bodyGrad.addColorStop(0, '#49226e');
+        bodyGrad.addColorStop(0.7, '#22103c');
+        bodyGrad.addColorStop(1, '#120722');
+      } else if (s.chaser) {
         bodyGrad.addColorStop(0, '#4c1836');
         bodyGrad.addColorStop(0.7, '#290d22');
         bodyGrad.addColorStop(1, '#180716');
@@ -810,24 +1351,38 @@
       ctx.closePath();
       ctx.fill();
 
-      // Subtle icy rim highlight
-      ctx.strokeStyle = s.chaser ? 'rgba(255, 138, 118, 0.42)' : 'rgba(148, 212, 248, 0.34)';
+      // Stalker crown horns
+      if (s.stalker) {
+        ctx.fillStyle = '#391b58';
+        ctx.beginPath();
+        ctx.moveTo(-12, -16 + wob * 0.3);
+        ctx.lineTo(-17, -27 + wob * 0.3);
+        ctx.lineTo(-5, -20 + wob * 0.3);
+        ctx.closePath();
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(12, -16 + wob * 0.3);
+        ctx.lineTo(17, -27 + wob * 0.3);
+        ctx.lineTo(5, -20 + wob * 0.3);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      ctx.strokeStyle = s.stalker ? 'rgba(202, 152, 255, 0.48)' : s.chaser ? 'rgba(255, 138, 118, 0.42)' : 'rgba(148, 212, 248, 0.34)';
       ctx.lineWidth = 1.4;
       ctx.stroke();
 
-      // Expressive glowing frost eyes
-      var eyeColor = s.chaser ? '#ff9d7e' : '#b8e8ff';
+      var eyeColor = isBanished ? '#ffe69a' : s.stalker ? '#e4a6ff' : s.chaser ? '#ff9d7e' : '#b8e8ff';
       ctx.fillStyle = eyeColor;
       ctx.shadowColor = eyeColor;
       ctx.shadowBlur = 7;
       ctx.beginPath();
-      ctx.ellipse(-6.5, -3 + wob * 0.3, 3.2, 2.3, s.chaser ? 0.22 : -0.1, 0, Math.PI * 2);
-      ctx.ellipse(6.5, -3 + wob * 0.3, 3.2, 2.3, s.chaser ? -0.22 : 0.1, 0, Math.PI * 2);
+      ctx.ellipse(-6.5, -3 + wob * 0.3, 3.2, 2.3, s.chaser || s.stalker ? 0.22 : -0.1, 0, Math.PI * 2);
+      ctx.ellipse(6.5, -3 + wob * 0.3, 3.2, 2.3, s.chaser || s.stalker ? -0.22 : 0.1, 0, Math.PI * 2);
       ctx.fill();
       ctx.shadowBlur = 0;
 
-      // Subtle directional chevron for patrol wisps
-      if (!s.chaser) {
+      if (!s.chaser && !s.stalker && !isBanished) {
         var dirAng = s.horiz ? (s.dir > 0 ? 0 : Math.PI) : (s.dir > 0 ? Math.PI / 2 : -Math.PI / 2);
         var cx = Math.cos(dirAng) * (s.r + 7);
         var cy = Math.sin(dirAng) * (s.r + 7);
@@ -855,7 +1410,6 @@
       ctx.arc(cx, cy - 13, 10.6, 0, Math.PI * 2);
       ctx.fill();
 
-      // Rosy winter cheeks
       ctx.fillStyle = cheek;
       ctx.globalAlpha = 0.52;
       ctx.beginPath();
@@ -864,7 +1418,6 @@
       ctx.fill();
       ctx.globalAlpha = 1;
 
-      // Expressive storybook eyes
       [-4.1, 4.1].forEach(function (ex) {
         ctx.fillStyle = '#fffdf7';
         ctx.beginPath();
@@ -884,7 +1437,6 @@
         ctx.fill();
       });
 
-      // Soft eyebrows + gentle smile
       ctx.strokeStyle = 'rgba(42, 22, 10, 0.82)';
       ctx.lineWidth = 1.1;
       ctx.lineCap = 'round';
@@ -906,7 +1458,6 @@
       var lOff = Math.sin(stride) * 2.2;
       var rOff = -lOff;
 
-      // Boots & legs
       ctx.strokeStyle = '#2d2018';
       ctx.lineWidth = 3.4;
       ctx.lineCap = 'round';
@@ -923,7 +1474,6 @@
       ctx.ellipse(cx + 4.5, cy + 21.5 + rOff * 0.5, 3.6, 1.9, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Quilted puffer coat silhouette
       ctx.fillStyle = coat;
       ctx.beginPath();
       ctx.moveTo(cx - 6.8, cy - 3.5);
@@ -937,7 +1487,6 @@
       ctx.lineWidth = 1.2;
       ctx.stroke();
 
-      // Puffer quilt lines
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -947,7 +1496,6 @@
       ctx.lineTo(cx + 9.5, cy + 10.5);
       ctx.stroke();
 
-      // Center placket + warm buttons
       ctx.fillStyle = coatLight;
       ctx.fillRect(cx - 1, cy - 2.5, 2, 18.5);
       ctx.fillStyle = '#ffefbf';
@@ -956,7 +1504,6 @@
       ctx.arc(cx, cy + 8.5, 1.25, 0, Math.PI * 2);
       ctx.fill();
 
-      // Warm knit gold scarf
       if (scarfMode !== 0) {
         ctx.fillStyle = '#f2b824';
         drawRoundedRect(ctx, cx - 7.8, cy - 5.5, 15.6, 4.2, 2);
@@ -964,12 +1511,10 @@
         ctx.strokeStyle = '#a86e0c';
         ctx.lineWidth = 0.8;
         ctx.stroke();
-        // Hanging tail
         ctx.fillStyle = '#e5a319';
         drawRoundedRect(ctx, cx + 2.4, cy - 2, 3.8, scarfMode === 2 ? 10 : 7.5, 1.2);
         ctx.fill();
         if (scarfMode === 2) {
-          // Double wrap when Rosa wears both scarves!
           ctx.fillStyle = '#ffd55e';
           drawRoundedRect(ctx, cx - 7.8, cy - 1.8, 15.6, 3.4, 1.5);
           ctx.fill();
@@ -980,7 +1525,6 @@
     function drawMaya(cx, cy, scarfGiven, stride) {
       drawCoatBody(cx, cy, '#3574d4', '#1f4b96', 'rgba(130, 185, 255, 0.35)', scarfGiven ? 0 : 1, stride);
 
-      // Curly hair puffs behind face
       ctx.fillStyle = '#241309';
       [
         [cx - 9.2, cy - 21.5, 6.2],
@@ -998,7 +1542,6 @@
 
       drawFace(cx, cy, '#9e6742', '#ff7b61');
 
-      // Fuzzy sky-blue earmuffs (matching cover art!)
       ctx.strokeStyle = '#6ba6e8';
       ctx.lineWidth = 2.6;
       ctx.beginPath();
@@ -1013,14 +1556,12 @@
       ctx.lineWidth = 0.9;
       ctx.stroke();
 
-      // Tiny golden vector star hair clip (zero unicode!)
       ctx.fillStyle = '#ffd966';
       drawStarShape(ctx, cx + 8.6, cy - 22.8, 3.6, 1.5, 5);
       ctx.fill();
     }
 
     function drawRosa(cx, cy, scarfGiven, stride) {
-      // Side braid behind shoulder
       ctx.fillStyle = '#8b3e1e';
       ctx.beginPath();
       ctx.ellipse(cx - 9.8, cy - 6.5, 3.3, 8.5, 0.14, 0, Math.PI * 2);
@@ -1028,7 +1569,6 @@
 
       drawCoatBody(cx, cy, '#d94538', '#92221a', 'rgba(255, 155, 138, 0.35)', scarfGiven ? 2 : 1, stride + Math.PI);
 
-      // Woven side braid segments
       ctx.fillStyle = '#924220';
       [[cx + 9.2, cy + 1, 3.4], [cx + 10.6, cy + 6.2, 3.0], [cx + 9.5, cy + 11, 2.7]].forEach(function (p) {
         ctx.beginPath();
@@ -1042,13 +1582,11 @@
 
       drawFace(cx, cy, '#fcd6b1', '#ff6d6a');
 
-      // Hair fringe
       ctx.fillStyle = '#8b3e1e';
       ctx.beginPath();
       ctx.arc(cx, cy - 22, 10.2, Math.PI, Math.PI * 2);
       ctx.fill();
 
-      // Chunky red knit beanie + cream cuff + pom-pom
       ctx.fillStyle = '#d94538';
       ctx.beginPath();
       ctx.arc(cx, cy - 21.2, 10.8, Math.PI, Math.PI * 2);
@@ -1086,17 +1624,29 @@
         ctx.restore();
       }
 
-      // Dynamic warm lantern light pool on snow
+      // Dynamic warm lantern light pool on snow (amplified by flare flash & braziers!)
       var lightRatio = g.totalLights > 0 ? g.collected / g.totalLights : 0;
-      var glowR = 64 + lightRatio * 48 + Math.sin(tick * 0.08) * 3.5 + (g.combo >= 3 ? 22 : 0) + (g.holding ? 26 : 0);
+      var glowR = 76 + lightRatio * 52 + Math.sin(tick * 0.08) * 3.5 + (g.combo >= 3 ? 24 : 0) + (g.holding ? 28 : 0) + g.flareFlash * 110;
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
       var glow = ctx.createRadialGradient(x, y + 6, 4, x, y + 6, glowR);
-      glow.addColorStop(0, g.holding ? 'rgba(255, 212, 130, 0.66)' : 'rgba(255, 214, 118, 0.5)');
-      glow.addColorStop(0.5, 'rgba(245, 178, 66, 0.16)');
+      glow.addColorStop(0, g.holding ? 'rgba(255, 212, 130, 0.72)' : 'rgba(255, 214, 118, 0.56)');
+      glow.addColorStop(0.5, 'rgba(245, 178, 66, 0.22)');
       glow.addColorStop(1, 'rgba(245, 178, 66, 0)');
       ctx.fillStyle = glow;
       ctx.beginPath();
       ctx.arc(x, y + 6, glowR, 0, Math.PI * 2);
       ctx.fill();
+      ctx.restore();
+
+      // Sheltered lee shimmer when braced behind rock in gale
+      if (g.inWindShelter) {
+        ctx.strokeStyle = 'rgba(104, 238, 218, 0.65)';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(x, y, 36 + Math.sin(tick * 0.1) * 2, 0, Math.PI * 2);
+        ctx.stroke();
+      }
 
       // Holding hands warm hearth rings
       if (g.holding) {
@@ -1130,16 +1680,15 @@
       }
 
       // Ground drop shadow
-      ctx.fillStyle = 'rgba(4, 10, 16, 0.36)';
+      ctx.fillStyle = 'rgba(4, 10, 16, 0.38)';
       ctx.beginPath();
       ctx.ellipse(x, y + 23.5, 30, 5.8, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Draw Maya (left) and Rosa (right)
       drawMaya(x - 14 + shiver, y - bob, g.scarfGiven, g.stride);
       drawRosa(x + 14, y - bob * 0.85, g.scarfGiven, g.stride);
 
-      // Clasped inner arms + mittens
+      // Clasped inner arms
       ctx.strokeStyle = '#3574d4';
       ctx.lineWidth = 3.5;
       ctx.lineCap = 'round';
@@ -1154,15 +1703,14 @@
       ctx.lineTo(x + 1, y + 6 - bob);
       ctx.stroke();
 
-      // Shared swinging miniature brass lantern held between them
+      // Shared swinging brass lantern
       var sway = Math.sin(g.stride) * (g.moving ? 0.16 : 0.04);
       ctx.save();
       ctx.translate(x, y + 6.5 - bob);
       ctx.rotate(sway);
-      ctx.fillStyle = '#ffe594';
       ctx.beginPath();
-      ctx.arc(0, 5.5, 8, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(255, 224, 128, 0.45)';
+      ctx.arc(0, 5.5, 8.5, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255, 224, 128, 0.5)';
       ctx.fill();
       ctx.fillStyle = '#ffd966';
       ctx.fillRect(-2.6, 2.5, 5.2, 6);
@@ -1173,7 +1721,6 @@
       ctx.beginPath();
       ctx.arc(0, 5.5, 1.5, 0, Math.PI * 2);
       ctx.fill();
-      // Clasped golden mittens above handle
       ctx.fillStyle = '#f2b824';
       ctx.beginPath();
       ctx.arc(0, 0.5, 3.6, 0, Math.PI * 2);
@@ -1183,7 +1730,15 @@
       ctx.stroke();
       ctx.restore();
 
-      // Holding hands warm floating vector heart
+      // Cold breath vapor puffs when chilly (<48% warmth)
+      if (g.state === 'playing' && g.warmth < 48 && !g.settings.reducedMotion) {
+        var bp = (tick * 0.025) % 1;
+        ctx.fillStyle = 'rgba(222, 240, 255, ' + ((1 - bp) * 0.32).toFixed(2) + ')';
+        ctx.beginPath();
+        ctx.arc(x + g.player.face * (10 + bp * 10), y - 14 - bp * 8, 2.5 + bp * 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
       if (g.holding) {
         ctx.save();
         ctx.fillStyle = 'rgba(255, 134, 146, ' + (0.72 + 0.25 * Math.sin(tick * 0.12)).toFixed(2) + ')';
@@ -1192,7 +1747,6 @@
         ctx.restore();
       }
 
-      // Gentle breathe circle after bump / chill
       if (g.breathe > 0) {
         var bph = (2.4 - g.breathe) / 2.4;
         ctx.strokeStyle = 'rgba(130, 224, 210, 0.78)';
@@ -1200,37 +1754,37 @@
         ctx.beginPath();
         ctx.arc(x, y, 36 + Math.sin(Math.max(0, bph) * Math.PI) * 14, 0, Math.PI * 2);
         ctx.stroke();
-        ctx.fillStyle = 'rgba(235, 250, 245, 0.95)';
-        ctx.font = '600 11px system-ui, -apple-system, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText('Breathe in... and out...', x, y - 47);
+        if (!g.bubble || g.bubble.life <= 0) {
+          ctx.fillStyle = 'rgba(235, 250, 245, 0.95)';
+          ctx.font = '600 12px "Barlow", sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText('Breathe in... and out...', x, y - 47);
+        }
       }
 
-      // Crisp short speech bubble
       if (g.bubble && g.bubble.life > 0) {
         ctx.save();
         ctx.globalAlpha = Math.max(0, Math.min(1, g.bubble.life * 1.4));
-        ctx.font = '600 12px system-ui, -apple-system, sans-serif';
+        ctx.font = '600 12.5px "Barlow", sans-serif';
         var bw = ctx.measureText(g.bubble.text).width + 18;
-        var bh = 24;
+        var bh = 25;
         var bx = Math.max(10, Math.min(W - bw - 10, x - bw / 2));
-        var by = Math.max(10, y - 74);
-        drawRoundedRect(ctx, bx, by, bw, bh, 4);
-        ctx.fillStyle = 'rgba(248, 242, 224, 0.95)';
+        var by = Math.max(10, y - 76);
+        drawRoundedRect(ctx, bx, by, bw, bh, 2);
+        ctx.fillStyle = 'rgba(248, 242, 224, 0.96)';
         ctx.fill();
-        ctx.strokeStyle = 'rgba(166, 111, 20, 0.8)';
-        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = 'rgba(166, 111, 20, 0.75)';
+        ctx.lineWidth = 1;
         ctx.stroke();
-        // Little pointer tick
         var px = Math.max(bx + 8, Math.min(bx + bw - 8, x));
         ctx.beginPath();
         ctx.moveTo(px - 4, by + bh);
         ctx.lineTo(px, by + bh + 5);
         ctx.lineTo(px + 4, by + bh);
         ctx.closePath();
-        ctx.fillStyle = 'rgba(248, 242, 224, 0.95)';
+        ctx.fillStyle = 'rgba(248, 242, 224, 0.96)';
         ctx.fill();
-        ctx.fillStyle = '#241a08';
+        ctx.fillStyle = '#201606';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(g.bubble.text, bx + bw / 2, by + bh / 2 + 0.5);
@@ -1263,40 +1817,39 @@
     function drawScarfMomentOverlay(g) {
       var sa = Math.min(1, g.scarfBeat);
       ctx.save();
-      ctx.fillStyle = 'rgba(18, 12, 4, ' + (0.34 * sa).toFixed(2) + ')';
+      ctx.fillStyle = 'rgba(14, 10, 4, ' + (0.36 * sa).toFixed(2) + ')';
       ctx.fillRect(0, 0, W, H);
 
       ctx.globalAlpha = sa;
-      var bw = 420;
+      var bw = 430;
       var bh = 94;
       var bx = (W - bw) / 2;
       var by = H * 0.68;
 
-      drawRoundedRect(ctx, bx, by, bw, bh, 5);
-      ctx.fillStyle = 'rgba(15, 29, 40, 0.94)';
+      drawRoundedRect(ctx, bx, by, bw, bh, 2);
+      ctx.fillStyle = 'rgba(9, 19, 30, 0.94)';
       ctx.fill();
-      ctx.strokeStyle = 'rgba(240, 180, 41, 0.85)';
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = 'rgba(240, 178, 46, 0.85)';
+      ctx.lineWidth = 1.2;
       ctx.stroke();
 
-      // Vector scarf emblem (no emoji!)
       ctx.save();
-      ctx.translate(W / 2 - 102, by + 27);
+      ctx.translate(W / 2 - 108, by + 27);
       ctx.fillStyle = '#f2b824';
-      drawRoundedRect(ctx, -10, -3.5, 20, 6.5, 2);
+      drawRoundedRect(ctx, -10, -3.5, 20, 6.5, 1.5);
       ctx.fill();
-      drawRoundedRect(ctx, 2, 2, 5.5, 10, 1.5);
+      drawRoundedRect(ctx, 2, 2, 5.5, 10, 1);
       ctx.fill();
       ctx.restore();
 
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = '#ffd970';
-      ctx.font = '700 16px "Iowan Old Style", Georgia, serif';
-      ctx.fillText('THE SCARF MOMENT', W / 2 + 10, by + 28);
+      ctx.font = '900 18px "Fraunces", Georgia, serif';
+      ctx.fillText('THE SCARF MOMENT', W / 2 + 8, by + 28);
 
       ctx.fillStyle = '#f5eedc';
-      ctx.font = '500 13px system-ui, -apple-system, sans-serif';
+      ctx.font = '500 13.5px "Barlow", sans-serif';
       ctx.fillText('"You need it more."   "Then we help each other."', W / 2, by + 60);
 
       ctx.restore();
@@ -1304,32 +1857,36 @@
 
     function render(g) {
       resize();
+      if (g.bounceDirty) {
+        rebakeBounceField(g);
+      }
+
       var vw = view.width;
       var vh = view.height;
       var dpr = view.dpr;
       var tick = g.tick;
+      var biome = g.biome || NS.BIOMES[0];
 
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      // Compute dawn warmth progression
       var ratio = g.totalLights > 0 ? g.collected / g.totalLights : 0;
-      var bright = Math.min(1, ratio * 0.58 + (g.state === 'finished' ? 0.42 : 0) + g.winGlow);
+      var bright = Math.min(1, ratio * 0.5 + (biome.id === 4 ? 0.25 : 0) + (g.state === 'finished' ? 0.42 : 0) + g.winGlow);
 
-      // 1. Full-viewport twilight-to-dawn sky gradient (ZERO letterbox bars!)
-      var skyTop = lerpColor([9, 20, 34], [58, 52, 82], bright);
-      var skyMid = lerpColor([16, 36, 52], [134, 88, 96], bright);
-      var skyLow = lerpColor([22, 46, 58], [214, 158, 102], bright);
+      // 1. Full-viewport biome-matched sky & perimeter snow floor
+      var topRgb = hexToRgb(biome.skyTop);
+      var midRgb = hexToRgb(biome.skyMid);
+      var lowRgb = hexToRgb(biome.skyLow);
       var skyGrad = ctx.createLinearGradient(0, 0, 0, vh);
-      skyGrad.addColorStop(0, skyTop);
-      skyGrad.addColorStop(0.45, skyMid);
-      skyGrad.addColorStop(1, skyLow);
+      skyGrad.addColorStop(0, lerpColor(topRgb, [48, 44, 78], bright * 0.65));
+      skyGrad.addColorStop(0.45, lerpColor(midRgb, [118, 82, 98], bright * 0.65));
+      skyGrad.addColorStop(1, lerpColor(lowRgb, [178, 134, 96], bright * 0.55));
       ctx.fillStyle = skyGrad;
       ctx.fillRect(0, 0, vw, vh);
 
-      // 2. Starfield in upper sky
-      if (bright < 0.78) {
-        var starAlphaBase = Math.max(0, 1 - bright * 1.25);
+      // 2. Twinkling winter starfield
+      if (bright < 0.82) {
+        var starAlphaBase = Math.max(0, 1 - bright * 1.15);
         for (var si = 0; si < stars.length; si++) {
           var st = stars[si];
           var tw = 0.35 + 0.65 * Math.abs(Math.sin(tick * st.sp + st.p));
@@ -1340,45 +1897,40 @@
         }
       }
 
-      // 3. Subtle northern aurora shimmer ribbon
-      if (bright < 0.6) {
-        ctx.save();
-        var aurAlpha = (0.12 * (1 - bright * 1.5)).toFixed(3);
-        var ag = ctx.createLinearGradient(vw * 0.15, vh * 0.05, vw * 0.75, vh * 0.25);
-        ag.addColorStop(0, 'rgba(56, 184, 168, 0)');
-        ag.addColorStop(0.5, 'rgba(72, 206, 178, ' + aurAlpha + ')');
-        ag.addColorStop(1, 'rgba(130, 178, 245, 0)');
-        ctx.fillStyle = ag;
-        ctx.beginPath();
-        ctx.moveTo(0, vh * 0.14);
-        ctx.bezierCurveTo(
-          vw * 0.3, vh * (0.04 + Math.sin(tick * 0.008) * 0.02),
-          vw * 0.65, vh * (0.2 + Math.cos(tick * 0.007) * 0.02),
-          vw, vh * 0.1
-        );
-        ctx.lineTo(vw, vh * 0.28);
-        ctx.bezierCurveTo(
-          vw * 0.65, vh * 0.32,
-          vw * 0.3, vh * 0.18,
-          0, vh * 0.26
-        );
-        ctx.closePath();
-        ctx.fill();
-        ctx.restore();
-      }
+      // 3. Biome-tinted northern aurora shimmer ribbon
+      var aur = biome.aurora || [64, 212, 184];
+      ctx.save();
+      var aurAlpha = (0.14 * Math.max(0.25, 1 - bright * 0.9)).toFixed(3);
+      var ag = ctx.createLinearGradient(vw * 0.12, vh * 0.04, vw * 0.82, vh * 0.24);
+      ag.addColorStop(0, 'rgba(' + aur[0] + ',' + aur[1] + ',' + aur[2] + ',0)');
+      ag.addColorStop(0.5, 'rgba(' + aur[0] + ',' + aur[1] + ',' + aur[2] + ',' + aurAlpha + ')');
+      ag.addColorStop(1, 'rgba(140, 184, 255, 0)');
+      ctx.fillStyle = ag;
+      ctx.beginPath();
+      ctx.moveTo(0, vh * 0.12);
+      ctx.bezierCurveTo(
+        vw * 0.32, vh * (0.03 + Math.sin(tick * 0.008) * 0.02),
+        vw * 0.68, vh * (0.19 + Math.cos(tick * 0.007) * 0.02),
+        vw, vh * 0.08
+      );
+      ctx.lineTo(vw, vh * 0.26);
+      ctx.bezierCurveTo(vw * 0.68, vh * 0.3, vw * 0.32, vh * 0.16, 0, vh * 0.24);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
 
-      // 4. Crisp storybook crescent moon (above horizon on all aspect ratios) or rising dawn sun
-      var horizonY = Math.min(vh * 0.28, Math.max(92, view.offsetY + 26));
-      if (bright < 0.62) {
+      // 4. Crescent moon / Alpine Dawn sun above horizon
+      var horizonY = Math.min(vh * 0.26, Math.max(82, view.offsetY + 22));
+      if (biome.id !== 4 && bright < 0.65) {
         var mx = vw * 0.14;
-        var my = Math.max(36, horizonY - 44);
-        var ma = Math.max(0, 0.94 - bright * 1.38);
-        var mh = ctx.createRadialGradient(mx, my, 4, mx, my, 64);
+        var my = Math.max(36, horizonY - 40);
+        var ma = Math.max(0, 0.92 - bright * 1.3);
+        var mh = ctx.createRadialGradient(mx, my, 4, mx, my, 66);
         mh.addColorStop(0, 'rgba(225, 240, 255, ' + (ma * 0.34).toFixed(2) + ')');
         mh.addColorStop(1, 'rgba(225, 240, 255, 0)');
         ctx.fillStyle = mh;
         ctx.beginPath();
-        ctx.arc(mx, my, 64, 0, Math.PI * 2);
+        ctx.arc(mx, my, 66, 0, Math.PI * 2);
         ctx.fill();
 
         ctx.save();
@@ -1386,64 +1938,53 @@
         ctx.rotate(-0.32);
         ctx.fillStyle = 'rgba(248, 249, 232, ' + ma.toFixed(2) + ')';
         ctx.beginPath();
-        ctx.arc(0, 0, 15, 0.55, Math.PI * 2 - 0.55, false);
-        ctx.arc(6.5, 0, 12.2, Math.PI * 2 - 0.72, 0.72, true);
+        ctx.arc(0, 0, 14, 0.55, Math.PI * 2 - 0.55, false);
+        ctx.arc(6.2, 0, 11.4, Math.PI * 2 - 0.72, 0.72, true);
         ctx.closePath();
         ctx.fill();
         ctx.restore();
       }
-      if (bright > 0.28) {
-        var sunA = Math.min(1, (bright - 0.28) / 0.55);
-        var sx = vw * 0.82;
-        var sy = Math.max(46, horizonY - 22 - sunA * 18);
-        var sg = ctx.createRadialGradient(sx, sy, 6, sx, sy, 118);
-        sg.addColorStop(0, 'rgba(255, 234, 158, ' + (0.85 * sunA).toFixed(2) + ')');
-        sg.addColorStop(0.45, 'rgba(245, 180, 95, ' + (0.35 * sunA).toFixed(2) + ')');
-        sg.addColorStop(1, 'rgba(245, 180, 95, 0)');
+      if (biome.id === 4 || bright > 0.32) {
+        var sunA = biome.id === 4 ? 0.86 : Math.min(1, (bright - 0.32) / 0.52);
+        var sx = vw * 0.84;
+        var sy = Math.max(44, horizonY - 18 - sunA * 14);
+        var sg = ctx.createRadialGradient(sx, sy, 6, sx, sy, 128);
+        sg.addColorStop(0, 'rgba(255, 224, 162, ' + (0.88 * sunA).toFixed(2) + ')');
+        sg.addColorStop(0.42, 'rgba(245, 168, 104, ' + (0.36 * sunA).toFixed(2) + ')');
+        sg.addColorStop(1, 'rgba(245, 168, 104, 0)');
         ctx.fillStyle = sg;
         ctx.beginPath();
-        ctx.arc(sx, sy, 118, 0, Math.PI * 2);
+        ctx.arc(sx, sy, 128, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      // 5. Layered snowy mountain ridges melting seamlessly into the winter forest floor
-      ctx.fillStyle = lerpColor([14, 30, 44], [62, 56, 76], bright);
+      // 5. Distant snowy mountain silhouette & perimeter winter ground
+      ctx.fillStyle = lerpColor([14, 28, 44], [58, 52, 74], bright);
       ctx.beginPath();
       ctx.moveTo(0, horizonY + 12);
-      ctx.lineTo(vw * 0.16, horizonY - 48);
+      ctx.lineTo(vw * 0.16, horizonY - 46);
       ctx.lineTo(vw * 0.34, horizonY - 12);
-      ctx.lineTo(vw * 0.56, horizonY - 62);
-      ctx.lineTo(vw * 0.78, horizonY - 16);
-      ctx.lineTo(vw * 0.94, horizonY - 46);
-      ctx.lineTo(vw, horizonY - 24);
+      ctx.lineTo(vw * 0.56, horizonY - 58);
+      ctx.lineTo(vw * 0.78, horizonY - 14);
+      ctx.lineTo(vw * 0.94, horizonY - 44);
+      ctx.lineTo(vw, horizonY - 22);
       ctx.lineTo(vw, vh);
       ctx.lineTo(0, vh);
       ctx.closePath();
       ctx.fill();
 
-      // Secondary closer pine-hill silhouette with soft rolling curve
-      var floorGrad = ctx.createLinearGradient(0, horizonY - 18, 0, vh);
-      floorGrad.addColorStop(0, lerpColor([18, 38, 50], [64, 72, 78], bright));
-      floorGrad.addColorStop(0.22, lerpColor([20, 42, 54], [66, 76, 80], bright));
-      floorGrad.addColorStop(1, lerpColor([11, 24, 34], [44, 56, 62], bright));
+      var amb = biome.ambientTint || [18, 34, 52];
+      var outerR = Math.max(8, Math.round(amb[0] * 0.78 + 4));
+      var outerG = Math.max(16, Math.round(amb[1] * 0.95 + 10));
+      var outerB = Math.max(28, Math.round(amb[2] * 1.15 + 18));
+      var floorGrad = ctx.createLinearGradient(0, horizonY - 10, 0, vh);
+      floorGrad.addColorStop(0, 'rgb(' + outerR + ',' + outerG + ',' + outerB + ')');
+      floorGrad.addColorStop(0.55, 'rgb(' + Math.max(6, outerR - 2) + ',' + Math.max(12, outerG - 2) + ',' + Math.max(22, outerB - 2) + ')');
+      floorGrad.addColorStop(1, 'rgb(' + Math.max(5, outerR - 5) + ',' + Math.max(10, outerG - 6) + ',' + Math.max(18, outerB - 8) + ')');
       ctx.fillStyle = floorGrad;
-      ctx.beginPath();
-      ctx.moveTo(0, horizonY + 4);
-      ctx.bezierCurveTo(vw * 0.28, horizonY - 24, vw * 0.68, horizonY + 18, vw, horizonY - 10);
-      ctx.lineTo(vw, vh);
-      ctx.lineTo(0, vh);
-      ctx.closePath();
-      ctx.fill();
+      ctx.fillRect(0, horizonY - 6, vw, vh - horizonY + 10);
 
-      // Soft horizon atmospheric mist veil
-      var mist = ctx.createLinearGradient(0, horizonY - 34, 0, horizonY + 54);
-      mist.addColorStop(0, 'rgba(180, 214, 236, 0)');
-      mist.addColorStop(0.5, bright > 0.4 ? 'rgba(244, 198, 146, 0.08)' : 'rgba(155, 204, 232, 0.07)');
-      mist.addColorStop(1, 'rgba(180, 214, 236, 0)');
-      ctx.fillStyle = mist;
-      ctx.fillRect(0, horizonY - 34, vw, 88);
-
-      // 6. Enter Playable World Space (with optional screen shake)
+      // 6. Enter Playable World Space
       ctx.save();
       var shakeX = 0;
       var shakeY = 0;
@@ -1454,72 +1995,134 @@
       ctx.translate(view.offsetX + shakeX, view.offsetY + shakeY);
       ctx.scale(view.scale, view.scale);
 
-      // Subtle snow clearing floor tone + snowdrifts
-      var clearGrad = ctx.createRadialGradient(W * 0.5, H * 0.5, 40, W * 0.5, H * 0.5, W * 0.64);
-      clearGrad.addColorStop(0, lerpColor([30, 56, 70], [82, 92, 94], bright));
-      clearGrad.addColorStop(1, 'rgba(18, 36, 48, 0)');
-      ctx.fillStyle = clearGrad;
-      ctx.fillRect(-200, -160, W + 400, H + 320);
+      // 6A. Offline Blender 4.4.3 Cycles Baked Terrain + Shadow + GI Lightmap!
+      var lm = lightmapImages[biome.id];
+      if (lm && lm.complete && lm.naturalWidth > 0) {
+        ctx.drawImage(lm, 0, 0, W, H);
+        // Deep 64px feathered edge melt so the Cycles stage dissolves seamlessly into perimeter forest
+        var edgeColor = 'rgb(' + outerR + ',' + outerG + ',' + outerB + ')';
+        var edgeMid = 'rgba(' + outerR + ',' + outerG + ',' + outerB + ',0.55)';
+        var edgeClear = 'rgba(' + outerR + ',' + outerG + ',' + outerB + ',0)';
+        var fadeD = 68;
+        var topFade = ctx.createLinearGradient(0, 0, 0, fadeD);
+        topFade.addColorStop(0, edgeColor);
+        topFade.addColorStop(0.45, edgeMid);
+        topFade.addColorStop(1, edgeClear);
+        ctx.fillStyle = topFade;
+        ctx.fillRect(-4, -4, W + 8, fadeD + 4);
 
-      // Soft feathered snowdrift pillows (radial gradients, no hard ellipse borders)
-      for (var di = 0; di < drifts.length; di++) {
-        var dr = drifts[di];
+        var botFade = ctx.createLinearGradient(0, H, 0, H - fadeD);
+        botFade.addColorStop(0, edgeColor);
+        botFade.addColorStop(0.45, edgeMid);
+        botFade.addColorStop(1, edgeClear);
+        ctx.fillStyle = botFade;
+        ctx.fillRect(-4, H - fadeD, W + 8, fadeD + 4);
+
+        var leftFade = ctx.createLinearGradient(0, 0, fadeD, 0);
+        leftFade.addColorStop(0, edgeColor);
+        leftFade.addColorStop(0.45, edgeMid);
+        leftFade.addColorStop(1, edgeClear);
+        ctx.fillStyle = leftFade;
+        ctx.fillRect(-4, -4, fadeD + 4, H + 8);
+
+        var rightFade = ctx.createLinearGradient(W, 0, W - fadeD, 0);
+        rightFade.addColorStop(0, edgeColor);
+        rightFade.addColorStop(0.45, edgeMid);
+        rightFade.addColorStop(1, edgeClear);
+        ctx.fillStyle = rightFade;
+        ctx.fillRect(W - fadeD, -4, fadeD + 4, H + 8);
+      } else {
+        var fallbackG = ctx.createRadialGradient(W * 0.5, H * 0.5, 40, W * 0.5, H * 0.5, W * 0.64);
+        fallbackG.addColorStop(0, lerpColor([28, 52, 72], [76, 86, 96], bright));
+        fallbackG.addColorStop(1, 'rgba(14, 28, 44, 0)');
+        ctx.fillStyle = fallbackG;
+        ctx.fillRect(0, 0, W, H);
+      }
+
+      // 6B. Marginsystems real-time bounce-light 2.5D occluded GI volume composite!
+      if (bounceVolume) {
         ctx.save();
-        ctx.translate(dr.x, dr.y);
-        ctx.scale(1, dr.ry / dr.rx);
-        var dg = ctx.createRadialGradient(0, 0, 4, 0, 0, dr.rx);
-        dg.addColorStop(0, 'rgba(208, 232, 248, 0.08)');
-        dg.addColorStop(0.6, 'rgba(208, 232, 248, 0.03)');
-        dg.addColorStop(1, 'rgba(208, 232, 248, 0)');
-        ctx.fillStyle = dg;
-        ctx.beginPath();
-        ctx.arc(0, 0, dr.rx, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.globalCompositeOperation = 'screen';
+        ctx.globalAlpha = 0.72;
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(bounceCanvas, 0, 0, W, H);
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.globalAlpha = 0.14;
+        ctx.drawImage(bounceCanvas, 0, 0, W, H);
         ctx.restore();
       }
 
-      // Soft curved trodden snow path from START clearing toward SHELTER
-      ctx.save();
-      ctx.strokeStyle = 'rgba(218, 236, 248, 0.08)';
-      ctx.lineWidth = 44;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(START.x, START.y);
-      ctx.bezierCurveTo(W * 0.34, H * 0.78, W * 0.56, H * 0.28, SHELTER.x, SHELTER.y + 24);
-      ctx.stroke();
+      // 6C. Interactive terrain overlays (Deep Snowdrifts & Frozen Ice / Thin Ice Cracks)
+      drawSnowDrifts(g);
+      drawIceZones(g);
 
-      ctx.strokeStyle = 'rgba(248, 230, 185, 0.05)';
-      ctx.lineWidth = 22;
-      ctx.stroke();
-      ctx.restore();
-
-      // Player snow footprints trail
+      // Soft footprints in the snow
       for (var fp = 0; fp < g.footprints.length; fp++) {
         var f = g.footprints[fp];
-        ctx.fillStyle = 'rgba(8, 20, 30, ' + (f.life * 0.36).toFixed(2) + ')';
+        ctx.fillStyle = 'rgba(6, 16, 28, ' + (f.life * 0.42).toFixed(2) + ')';
         ctx.beginPath();
         ctx.ellipse(f.x, f.y, 3.2, 2.0, f.ang, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      // Outer border forest trees (behind and around clearing)
-      for (var bi = 0; bi < borderTrees.length; bi++) {
-        var bt = borderTrees[bi];
-        drawPineTree(bt.x, bt.y, bt.s, bt.tone, bt.phase, g.displayStorm, tick, g.settings.reducedMotion);
+      // 6D. Real-time dynamic soft shadows cast behind trees & boulders from Maya & Rosa's moving lantern & lit braziers!
+      var trees = biome.trees || [];
+      for (var dsi = 0; dsi < trees.length; dsi++) {
+        var dt = trees[dsi];
+        drawDynamicShadowWedge(dt.x, dt.y + 2, 11 * dt.s, g.player.x, g.player.y + 4, 240, 0.46 + g.flareFlash * 0.16);
+        for (var dbi = 0; dbi < g.braziers.length; dbi++) {
+          if (g.braziers[dbi].lit) {
+            drawDynamicShadowWedge(dt.x, dt.y + 2, 11 * dt.s, g.braziers[dbi].x, g.braziers[dbi].y, 210, 0.36);
+          }
+        }
+      }
+      for (var dwi = 0; dwi < g.windbreaks.length; dwi++) {
+        var dw = g.windbreaks[dwi];
+        drawDynamicShadowWedge(dw.x, dw.y + 4, dw.rx * 0.72, g.player.x, g.player.y + 4, 260, 0.52);
+        for (var dwb = 0; dwb < g.braziers.length; dwb++) {
+          if (g.braziers[dwb].lit) {
+            drawDynamicShadowWedge(dw.x, dw.y + 4, dw.rx * 0.72, g.braziers[dwb].x, g.braziers[dwb].y, 230, 0.4);
+          }
+        }
       }
 
-      // Clearing pine trees
-      for (var ti = 0; ti < clearingTrees.length; ti++) {
-        var ct = clearingTrees[ti];
-        drawPineTree(ct.x, ct.y, ct.s, ct.tone, ct.phase, g.displayStorm, tick, g.settings.reducedMotion);
+      // 6E. Outer perimeter border pines
+      for (var bi2 = 0; bi2 < borderTrees.length; bi2++) {
+        var bt = borderTrees[bi2];
+        drawPineTree(bt.x, bt.y, bt.s, bt.tone, bt.phase, g.displayStorm, tick, g.settings.reducedMotion, null);
       }
 
-      // Soft golden guiding stepping-stones to next objective
+      // 6F. Depth-sorted world props (biome pines + stone windbreaks + braziers)
+      var props = [];
+      for (var ti2 = 0; ti2 < trees.length; ti2++) {
+        props.push({ kind: 'tree', y: trees[ti2].y, item: trees[ti2] });
+      }
+      for (var wi2 = 0; wi2 < g.windbreaks.length; wi2++) {
+        props.push({ kind: 'rock', y: g.windbreaks[wi2].y + g.windbreaks[wi2].ry * 0.4, item: g.windbreaks[wi2] });
+      }
+      for (var bzi = 0; bzi < g.braziers.length; bzi++) {
+        props.push({ kind: 'brazier', y: g.braziers[bzi].y + 8, item: g.braziers[bzi] });
+      }
+      props.sort(function (a, b) { return a.y - b.y; });
+
+      for (var pri = 0; pri < props.length; pri++) {
+        var pr = props[pri];
+        if (pr.kind === 'tree') {
+          var ct = pr.item;
+          drawPineTree(ct.x, ct.y, ct.s, ct.tone, ct.phase, g.displayStorm, tick, g.settings.reducedMotion, g);
+        } else if (pr.kind === 'rock') {
+          drawWindbreakRock(pr.item, g);
+        } else if (pr.kind === 'brazier') {
+          drawBrazier(pr.item, g);
+        }
+      }
+
+      // Soft golden guiding dots to next objective
       if (g.state === 'playing' && g.nearestTarget) {
         var tl = g.nearestTarget;
         var fdx = tl.x - g.player.x;
         var fdy = tl.y - g.player.y;
-        var fdist = Math.sqrt(fdx * fdx + fdy * fdy);
+        var fdist = Math.hypot(fdx, fdy);
         var fsteps = Math.floor(fdist / 28);
         var brightGuide = g.hintTime > 0 || g.isTutorial;
         for (var fi2 = 1; fi2 < fsteps; fi2++) {
@@ -1527,18 +2130,18 @@
           var gx = g.player.x + fdx * frac2;
           var gy = g.player.y + fdy * frac2;
           var wave = 0.28 + 0.42 * Math.sin(tick * 0.12 - fi2 * 0.8);
-          var alpha = brightGuide ? Math.max(0.28, wave * 0.95) : Math.max(0.1, wave * 0.55);
+          var alpha = brightGuide ? Math.max(0.28, wave * 0.95) : Math.max(0.1, wave * 0.52);
           ctx.fillStyle = 'rgba(255, 214, 102, ' + alpha.toFixed(2) + ')';
           ctx.beginPath();
-          ctx.arc(gx, gy, (brightGuide ? 4.2 : 2.8) * (0.75 + 0.25 * Math.sin(tick * 0.12 - fi2 * 0.8)), 0, Math.PI * 2);
+          ctx.arc(gx, gy, (brightGuide ? 4.2 : 2.6) * (0.75 + 0.25 * Math.sin(tick * 0.12 - fi2 * 0.8)), 0, Math.PI * 2);
           ctx.fill();
         }
       }
 
-      // Ambient drifting warm forest motes
-      for (var mi = 0; mi < motes.length; mi++) {
-        var m = motes[mi];
-        var ma2 = 0.2 + 0.5 * Math.abs(Math.sin(tick * 0.02 * m.s + m.p));
+      // Ambient warm drifting motes
+      for (var mi2 = 0; mi2 < motes.length; mi2++) {
+        var m = motes[mi2];
+        var ma2 = 0.22 + 0.5 * Math.abs(Math.sin(tick * 0.02 * m.s + m.p));
         ctx.fillStyle = 'rgba(255, 224, 138, ' + ma2.toFixed(2) + ')';
         ctx.beginPath();
         ctx.arc(m.x + Math.sin(tick * 0.012 + m.p) * 7, m.y + Math.cos(tick * 0.014 + m.p) * 5, 1.6, 0, Math.PI * 2);
@@ -1546,8 +2149,8 @@
       }
 
       // Collectible lanterns
-      for (var li = 0; li < g.lights.length; li++) {
-        var L = g.lights[li];
+      for (var li2 = 0; li2 < g.lights.length; li2++) {
+        var L = g.lights[li2];
         if (!L.taken) {
           drawLantern(L, tick, g.warmth, g.hintTime, Boolean(L.first || g.isTutorial));
         }
@@ -1561,14 +2164,36 @@
       // Cozy log cabin shelter
       drawShelter(g);
 
-      // Frost-wisp shadows
+      // Frost shadows & Stalkers
       for (var shi = 0; shi < g.shadows.length; shi++) {
         drawShadow(g.shadows[shi], tick);
       }
 
-      // Maya & Rosa (inside cabin on Epilogue finish)
+      // Maya & Rosa
       if (g.state !== 'finished') {
         drawPlayer(g);
+      }
+
+      // Lantern Flare Shockwave Pulse (Q)
+      if (g.flareWave) {
+        var fw = g.flareWave;
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        var fwg = ctx.createRadialGradient(fw.x, fw.y, Math.max(2, fw.r - 36), fw.x, fw.y, fw.r + 12);
+        fwg.addColorStop(0, 'rgba(255, 238, 168, 0)');
+        fwg.addColorStop(0.65, 'rgba(255, 214, 108, ' + (fw.life * 0.65).toFixed(2) + ')');
+        fwg.addColorStop(1, 'rgba(255, 238, 168, 0)');
+        ctx.fillStyle = fwg;
+        ctx.beginPath();
+        ctx.arc(fw.x, fw.y, fw.r + 12, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = 'rgba(255, 244, 194, ' + (fw.life * 0.92).toFixed(2) + ')';
+        ctx.lineWidth = 3 * fw.life + 1;
+        ctx.beginPath();
+        ctx.arc(fw.x, fw.y, fw.r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
       }
 
       // Warm ember particles
@@ -1589,43 +2214,43 @@
         }
       }
 
-      // Celebration confetti ribbons
+      // Confetti
       for (var ci = 0; ci < g.confetti.length; ci++) {
         var c = g.confetti[ci];
         ctx.fillStyle = c.c;
         ctx.fillRect(c.x, c.y, c.r, c.r * 0.55);
       }
 
-      // Crisp world floaters (zero emojis!)
+      // Crisp world floaters
       for (var fli = 0; fli < g.floaters.length; fli++) {
         var fl = g.floaters[fli];
         ctx.save();
         ctx.globalAlpha = Math.max(0, Math.min(1, fl.life * 1.25));
-        ctx.font = '700 13px system-ui, -apple-system, sans-serif';
+        ctx.font = '700 15px "Barlow Condensed", sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillStyle = 'rgba(10, 20, 28, 0.72)';
+        ctx.fillStyle = 'rgba(8, 16, 26, 0.78)';
         ctx.fillText(fl.text, fl.x + 1, fl.y + 1);
         ctx.fillStyle = fl.color || '#ffd970';
         ctx.fillText(fl.text, fl.x, fl.y);
         ctx.restore();
       }
 
-      // Scarf Moment cinematic overlay inside world coordinates
       if (g.scarfBeat > 0) {
         drawScarfMomentOverlay(g);
       }
 
       ctx.restore(); // Exit World Space
 
-      // 7. Full-viewport parallax snowfall & storm wind streaks
-      var snowCount = Math.floor(50 + g.displayStorm * 185);
-      var speedMult = g.settings.reducedMotion ? 0.35 : (0.55 + g.displayStorm * 1.7);
-      var windDrift = g.settings.reducedMotion ? 0.0002 : (0.00035 + g.displayStorm * 0.0019);
+      // 7. Full-viewport parallax snowfall & directional wind gust ribbons
+      var gustFactor = g.windPhase === 'gust' ? g.windStrength : g.windPhase === 'warn' ? 0.25 : 0;
+      var snowCount = Math.floor(55 + g.displayStorm * 165 + gustFactor * 40);
+      var speedMult = g.settings.reducedMotion ? 0.35 : (0.55 + g.displayStorm * 1.55 + gustFactor * 1.2);
+      var windU = g.settings.reducedMotion ? 0.0002 : (g.windCfg ? g.windDirX * (0.0007 + gustFactor * 0.0065) : -(0.00035 + g.displayStorm * 0.0018));
 
       for (var sfi = 0; sfi < snowCount && sfi < flakes.length; sfi++) {
         var flk = flakes[sfi];
         flk.v += flk.vy * speedMult;
-        flk.u += Math.sin(tick * 0.015 + flk.p) * 0.00022 - windDrift * (0.6 + flk.layer * 0.35);
+        flk.u += Math.sin(tick * 0.015 + flk.p) * 0.0002 + windU * (0.65 + flk.layer * 0.35);
         if (flk.v > 1.02) { flk.v = -0.02; flk.u = Math.random(); }
         if (flk.u < -0.02) flk.u = 1.02;
         if (flk.u > 1.02) flk.u = -0.02;
@@ -1637,20 +2262,29 @@
         ctx.fill();
       }
 
-      if (g.displayStorm > 0.52 && !g.settings.reducedMotion) {
-        ctx.strokeStyle = 'rgba(220, 240, 255, ' + ((g.displayStorm - 0.52) * 0.35).toFixed(2) + ')';
-        ctx.lineWidth = 1.3;
-        for (var ws = 0; ws < 8; ws++) {
-          var wy = ((ws * 97 + tick * 2.4) % (vh + 40)) - 20;
-          var wx = vw - (((ws * 193 + tick * 7.2) % (vw + 140)) - 60);
+      // Dramatic howling wind ribbons during gusts or heavy storm
+      if ((gustFactor > 0.1 || g.displayStorm > 0.52) && !g.settings.reducedMotion) {
+        var streakCount = gustFactor > 0.3 ? 18 : 8;
+        var streakAlpha = gustFactor > 0.1 ? (0.18 + gustFactor * 0.32) : ((g.displayStorm - 0.52) * 0.32);
+        var wdx = g.windCfg ? g.windDirX : -0.95;
+        var wdy = g.windCfg ? g.windDirY : 0.16;
+        ctx.strokeStyle = g.windPhase === 'warn'
+          ? 'rgba(255, 224, 146, ' + (streakAlpha * 0.8).toFixed(2) + ')'
+          : 'rgba(210, 238, 255, ' + streakAlpha.toFixed(2) + ')';
+        ctx.lineWidth = gustFactor > 0.3 ? 1.8 : 1.3;
+        for (var ws = 0; ws < streakCount; ws++) {
+          var spd = gustFactor > 0.3 ? 14 : 7.5;
+          var wy = ((ws * 73 + tick * spd * Math.abs(wdy + 0.3)) % (vh + 60)) - 30;
+          var wx = vw - (((ws * 157 + tick * spd) % (vw + 180)) - 90);
+          var slen = gustFactor > 0.3 ? 84 : 44;
           ctx.beginPath();
           ctx.moveTo(wx, wy);
-          ctx.lineTo(wx - 44, wy + 7);
+          ctx.lineTo(wx + wdx * slen, wy + wdy * slen);
           ctx.stroke();
         }
       }
 
-      // 8. Atmospheric vignette + fever glow + cold frost edges + warm collect flash
+      // 8. Atmospheric vignette + fever + cold frost + flare flash
       if (g.combo >= 3) {
         var fevG = ctx.createRadialGradient(vw / 2, vh / 2, Math.min(vw, vh) * 0.34, vw / 2, vh / 2, Math.max(vw, vh) * 0.72);
         fevG.addColorStop(0, 'rgba(240, 130, 40, 0)');
@@ -1659,10 +2293,10 @@
         ctx.fillRect(0, 0, vw, vh);
       }
 
-      var darkVig = Math.max(0.08, 0.42 - bright * 0.28 + g.displayStorm * 0.08);
-      var vig = ctx.createRadialGradient(vw / 2, vh / 2, Math.min(vw, vh) * 0.32, vw / 2, vh / 2, Math.max(vw, vh) * 0.78);
-      vig.addColorStop(0, 'rgba(4, 12, 18, 0)');
-      vig.addColorStop(1, 'rgba(4, 12, 18, ' + Math.min(0.62, darkVig).toFixed(2) + ')');
+      var darkVig = Math.max(0.1, 0.44 - bright * 0.24 + g.displayStorm * 0.08);
+      var vig = ctx.createRadialGradient(vw / 2, vh / 2, Math.min(vw, vh) * 0.34, vw / 2, vh / 2, Math.max(vw, vh) * 0.78);
+      vig.addColorStop(0, 'rgba(3, 9, 18, 0)');
+      vig.addColorStop(1, 'rgba(3, 9, 18, ' + Math.min(0.62, darkVig).toFixed(2) + ')');
       ctx.fillStyle = vig;
       ctx.fillRect(0, 0, vw, vh);
 
@@ -1675,8 +2309,9 @@
         ctx.fillRect(0, 0, vw, vh);
       }
 
-      if (g.collectFlash > 0 && !g.settings.reducedMotion) {
-        ctx.fillStyle = 'rgba(255, 204, 86, ' + (Math.max(0, g.collectFlash) * 0.14).toFixed(3) + ')';
+      var flash = Math.max(g.collectFlash * 0.12, g.flareFlash * 0.22);
+      if (flash > 0.005 && !g.settings.reducedMotion) {
+        ctx.fillStyle = 'rgba(255, 214, 108, ' + flash.toFixed(3) + ')';
         ctx.fillRect(0, 0, vw, vh);
       }
 
@@ -1688,7 +2323,7 @@
       render: render,
       screenToWorld: screenToWorld,
       getView: function () { return view; },
-      getClearingTrees: function () { return clearingTrees; }
+      getBounceStats: function () { return lastBakeStats; }
     };
   }
 
