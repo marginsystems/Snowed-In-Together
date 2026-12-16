@@ -941,14 +941,72 @@
         g.displayStorm += (g.storm - g.displayStorm) * 0.05;
       }
 
-      // Transient FX
+      // Transient FX (with optional drag, gravity, size, and glow support)
       for (var pi = g.particles.length - 1; pi >= 0; pi--) {
         var p = g.particles[pi];
         p.x += p.vx;
         p.y += p.vy;
-        p.vy += 0.02;
-        p.life -= 0.03;
+        if (p.drag) {
+          p.vx *= p.drag;
+          p.vy *= p.drag;
+        }
+        p.vy += p.grav !== undefined ? p.grav : 0.02;
+        p.life -= p.decay !== undefined ? p.decay : 0.03;
         if (p.life <= 0) g.particles.splice(pi, 1);
+      }
+
+      // Ambient world embers rising from chimney and lit braziers (even on title screen!)
+      if (!g.settings.reducedMotion && g.particles.length < 220) {
+        var windPushX = g.windPhase === 'gust' ? g.windDirX * 1.4 : (g.windCfg ? g.windDirX * 0.25 : 0.2);
+        if (g.tick % 9 === 0) {
+          g.particles.push({
+            x: SHELTER.x + 20 + (Math.random() * 6 - 3),
+            y: SHELTER.y - 41,
+            vx: windPushX * 0.5 + (Math.random() - 0.5) * 0.35,
+            vy: -0.45 - Math.random() * 0.45,
+            grav: -0.008,
+            drag: 0.99,
+            decay: 0.016,
+            r: 1.9,
+            glow: true,
+            life: 0.95,
+            color: Math.random() < 0.5 ? '#ffca6b' : '#ff9345'
+          });
+        }
+        for (var ebi = 0; ebi < g.braziers.length; ebi++) {
+          var eb = g.braziers[ebi];
+          if (eb.lit && (g.tick + ebi * 3) % 7 === 0 && g.particles.length < 220) {
+            g.particles.push({
+              x: eb.x + (Math.random() * 14 - 7),
+              y: eb.y - 10,
+              vx: windPushX * 0.6 + (Math.random() - 0.5) * 0.45,
+              vy: -0.55 - Math.random() * 0.65,
+              grav: -0.01,
+              drag: 0.985,
+              decay: 0.02,
+              r: 2.1,
+              glow: true,
+              life: 1.0,
+              color: Math.random() < 0.6 ? '#ffd872' : '#ff8a36'
+            });
+          }
+        }
+        // Wind-shed snow powder drifting off pine boughs during gusts
+        if (g.windPhase === 'gust' && g.biome && g.biome.trees && g.biome.trees.length > 0 && g.tick % 4 === 0 && g.particles.length < 220) {
+          var stree = g.biome.trees[(g.tick * 7) % g.biome.trees.length];
+          g.particles.push({
+            x: stree.x + (Math.random() * 20 - 10),
+            y: stree.y - 18 * stree.s,
+            vx: g.windDirX * (1.8 + Math.random() * 1.4),
+            vy: g.windDirY * (1.2 + Math.random() * 0.8) + 0.25,
+            grav: 0.006,
+            drag: 0.99,
+            decay: 0.024,
+            r: 2.0,
+            life: 0.85,
+            color: '#d8eefc'
+          });
+        }
       }
       for (var ci = g.confetti.length - 1; ci >= 0; ci--) {
         var c = g.confetti[ci];
@@ -1303,11 +1361,41 @@
             g.skateSoundAcc = 0;
             audio.skateTick();
           }
+          // Crystalline ice-blade frost sparks when carving across frozen pools
+          if (!g.settings.reducedMotion && speedNow > 70 && Math.random() < 0.42 && g.particles.length < 220) {
+            g.particles.push({
+              x: g.player.x + (Math.random() * 18 - 9),
+              y: g.player.y + 19,
+              vx: -g.player.vx * 0.004 + (Math.random() - 0.5) * 0.9,
+              vy: -0.35 - Math.random() * 0.5,
+              grav: 0.025,
+              decay: 0.036,
+              r: 1.8,
+              glow: true,
+              life: 0.82,
+              color: '#c8f2ff'
+            });
+          }
         } else {
           g.stepAcc += stepDist;
           if (g.stepAcc > (g.onDrift ? 22 : 28)) {
             g.stepAcc = 0;
-            audio.step();
+            audio.step(g.onDrift);
+            // Soft snow-kick puffs under boots on each stride
+            if (!g.settings.reducedMotion && g.particles.length < 220) {
+              g.particles.push({
+                x: g.player.x + (Math.random() * 16 - 8),
+                y: g.player.y + 20,
+                vx: -dx * 0.5 + (Math.random() - 0.5) * 0.5,
+                vy: -0.25 - Math.random() * 0.35,
+                grav: 0.014,
+                drag: 0.96,
+                decay: 0.032,
+                r: g.onDrift ? 2.8 : 2.1,
+                life: 0.7,
+                color: '#d8ecf9'
+              });
+            }
           }
           g.footprintAcc += stepDist;
           if (g.footprintAcc > 18) {

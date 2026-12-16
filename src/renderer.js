@@ -91,6 +91,23 @@
       lightmapImages[b.id] = img;
     });
 
+    // Offscreen quarter-res additive bloom buffer (240x135) for warm lantern/brazier/hearth halation
+    var BLOOM_W = 240;
+    var BLOOM_H = 135;
+    var bloomCanvas = document.createElement('canvas');
+    bloomCanvas.width = BLOOM_W;
+    bloomCanvas.height = BLOOM_H;
+    var bloomCtx = bloomCanvas.getContext('2d');
+    var supportsFilter = Boolean(bloomCtx && 'filter' in bloomCtx);
+
+    var FOG_PALETTES = [
+      [112, 168, 214], // 0: Midnight Pines (cool moonlit mist)
+      [116, 206, 232], // 1: Frozen Brook (icy brook mist)
+      [142, 158, 224], // 2: Howling Ridge (slate-violet ridge haze)
+      [102, 212, 206], // 3: Shattered Lake (frosty turquoise lake vapor)
+      [226, 174, 186]  // 4: Alpine Dawn (rose-lavender morning valley mist)
+    ];
+
     // Offscreen bounce-light irradiance field (120x68 smoothly upscaled over Cycles terrain)
     var BL_W = 120;
     var BL_H = 68;
@@ -321,13 +338,238 @@
     }
 
     var motes = [];
-    for (var mi = 0; mi < 26; mi++) {
+    for (var mi = 0; mi < 32; mi++) {
       motes.push({
         x: rng() * W,
         y: rng() * H,
         p: rng() * 6.28,
         s: 0.25 + rng() * 0.55
       });
+    }
+
+    // Drifting multi-layer atmospheric valley mist banks (back ground-hugging + subtle foreground wisps)
+    var fogBanks = [];
+    for (var fgi = 0; fgi < 20; fgi++) {
+      fogBanks.push({
+        x: rng() * (W + 320) - 160,
+        y: 35 + rng() * (H - 55),
+        rx: 130 + rng() * 175,
+        ry: 38 + rng() * 54,
+        speed: 0.14 + rng() * 0.24,
+        alpha: fgi < 14 ? (0.065 + rng() * 0.055) : (0.045 + rng() * 0.04),
+        phase: rng() * 6.28,
+        fg: fgi >= 14
+      });
+    }
+
+    // Diamond-dust snow crystal glints catching moonlight and warm lanterns across the snowfield
+    var diamondDust = [];
+    for (var ddi = 0; ddi < 58; ddi++) {
+      diamondDust.push({
+        x: 24 + rng() * (W - 48),
+        y: 28 + rng() * (H - 56),
+        p: rng() * 6.28,
+        sp: 0.035 + rng() * 0.065
+      });
+    }
+
+    function drawAtmosphericFog(g, isForeground) {
+      var biome = g.biome || NS.BIOMES[0];
+      var col = FOG_PALETTES[biome.id] || FOG_PALETTES[0];
+      var tick = g.tick;
+      var moveMult = g.settings.reducedMotion ? 0.12 : (1 + g.displayStorm * 0.9 + (g.windPhase === 'gust' ? g.windStrength * 2.2 : 0));
+      var dirSign = g.windCfg && g.windDirX < 0 ? -1 : 1;
+      var fogBoost = 0.85 + g.displayStorm * 0.45;
+
+      ctx.save();
+      for (var i = 0; i < fogBanks.length; i++) {
+        var fb = fogBanks[i];
+        if (fb.fg !== isForeground) continue;
+        var span = W + fb.rx * 2 + 120;
+        var rawX = fb.x + dirSign * tick * fb.speed * moveMult;
+        var fx = (((rawX + fb.rx + 60) % span) + span) % span - fb.rx - 60;
+        var fy = fb.y + Math.sin(tick * 0.008 + fb.phase) * 8;
+        var a = Math.min(0.18, fb.alpha * fogBoost * (0.82 + 0.18 * Math.sin(tick * 0.012 + fb.phase)));
+
+        ctx.save();
+        ctx.translate(fx, fy);
+        ctx.scale(1, fb.ry / fb.rx);
+        var fg = ctx.createRadialGradient(0, 0, fb.rx * 0.08, 0, 0, fb.rx);
+        fg.addColorStop(0, 'rgba(' + col[0] + ',' + col[1] + ',' + col[2] + ',' + a.toFixed(3) + ')');
+        fg.addColorStop(0.55, 'rgba(' + col[0] + ',' + col[1] + ',' + col[2] + ',' + (a * 0.44).toFixed(3) + ')');
+        fg.addColorStop(1, 'rgba(' + col[0] + ',' + col[1] + ',' + col[2] + ',0)');
+        ctx.fillStyle = fg;
+        ctx.beginPath();
+        ctx.arc(0, 0, fb.rx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    function drawDiamondDust(g) {
+      var tick = g.tick;
+      ctx.save();
+      for (var i = 0; i < diamondDust.length; i++) {
+        var dd = diamondDust[i];
+        var glint = Math.pow(Math.max(0, Math.sin(tick * dd.sp + dd.p)), 6);
+        if (glint < 0.08) continue;
+        var dPlayer = Math.hypot(dd.x - g.player.x, dd.y - g.player.y);
+        var warmBias = dPlayer < 175 ? (1 - dPlayer / 175) : 0;
+        var alpha = glint * (0.28 + warmBias * 0.55);
+        ctx.fillStyle = warmBias > 0.35
+          ? 'rgba(255, 236, 178, ' + alpha.toFixed(2) + ')'
+          : 'rgba(218, 240, 255, ' + alpha.toFixed(2) + ')';
+        var sz = 1.0 + glint * 1.4;
+        ctx.fillRect(dd.x - sz * 0.5, dd.y - sz * 0.5, sz, sz);
+      }
+      ctx.restore();
+    }
+
+    function renderWorldBloom(g) {
+      if (!bloomCtx) return;
+      var sx = BLOOM_W / W;
+      var sy = BLOOM_H / H;
+      var tick = g.tick;
+
+      bloomCtx.save();
+      bloomCtx.globalCompositeOperation = 'source-over';
+      bloomCtx.clearRect(0, 0, BLOOM_W, BLOOM_H);
+      bloomCtx.globalCompositeOperation = 'lighter';
+
+      function spot(wx, wy, rad, r, gr, b, alpha) {
+        var bx = wx * sx;
+        var by = wy * sy;
+        var br = Math.max(4, rad * sx);
+        var grad = bloomCtx.createRadialGradient(bx, by, br * 0.06, bx, by, br);
+        grad.addColorStop(0, 'rgba(' + r + ',' + gr + ',' + b + ',' + alpha.toFixed(3) + ')');
+        grad.addColorStop(0.45, 'rgba(' + r + ',' + gr + ',' + b + ',' + (alpha * 0.42).toFixed(3) + ')');
+        grad.addColorStop(1, 'rgba(' + r + ',' + gr + ',' + b + ',0)');
+        bloomCtx.fillStyle = grad;
+        bloomCtx.beginPath();
+        bloomCtx.arc(bx, by, br, 0, Math.PI * 2);
+        bloomCtx.fill();
+      }
+
+      // Cabin hearth & windows bloom
+      var cabPulse = 1 + Math.sin(tick * 0.08) * 0.06;
+      spot(SHELTER.x, SHELTER.y + 12, (g.shelterActive || g.state === 'finished' ? 148 : 96) * cabPulse, 255, 188, 84, g.shelterActive || g.state === 'finished' ? 0.58 : 0.32);
+
+      // Lit ancient stone braziers bloom
+      for (var bi = 0; bi < g.braziers.length; bi++) {
+        var bz = g.braziers[bi];
+        if (!bz.lit) continue;
+        var bp = 1 + Math.sin(tick * 0.14 + bi * 2.1) * 0.07;
+        spot(bz.x, bz.y - 4, (132 + bz.litFlash * 60) * bp, 255, 162, 64, 0.54 + bz.litFlash * 0.25);
+      }
+
+      // Collectible forest lanterns bloom
+      for (var li = 0; li < g.lights.length; li++) {
+        var L = g.lights[li];
+        if (L.taken) continue;
+        var lp = 1 + Math.sin(tick * 0.09 + L.p) * 0.08;
+        spot(L.x, L.y - 2, 66 * lp, 255, 206, 98, 0.42);
+      }
+
+      // Maya & Rosa's swinging lantern bloom
+      if (g.state !== 'finished') {
+        var pRad = 96 + (g.holding ? 28 : 0) + (g.combo >= 3 ? 26 : 0) + g.flareFlash * 125;
+        spot(g.player.x, g.player.y + 2, pRad, 255, 208, 108, 0.44 + g.flareFlash * 0.32);
+      }
+
+      // Golden starlight bonus bloom
+      if (g.bonus && g.state === 'playing') {
+        spot(g.bonus.x, g.bonus.y, 76, 152, 246, 224, 0.5);
+      }
+
+      // Lantern Flare expanding shockwave bloom
+      if (g.flareWave) {
+        spot(g.flareWave.x, g.flareWave.y, g.flareWave.r * 1.12, 255, 218, 118, g.flareWave.life * 0.52);
+      }
+
+      // Subtle eerie bloom around shadow & stalker wisps
+      for (var si = 0; si < g.shadows.length; si++) {
+        var sh = g.shadows[si];
+        if (sh.banished > 0) continue;
+        if (sh.stalker) spot(sh.x, sh.y - 2, 54, 186, 108, 255, sh.alert > 0 ? 0.44 : 0.24);
+        else if (sh.chaser) spot(sh.x, sh.y - 2, 48, 244, 102, 112, 0.3);
+        else spot(sh.x, sh.y - 2, 34, 122, 206, 255, 0.16);
+      }
+
+      bloomCtx.restore();
+
+      // Composite soft blurred bloom over the scene
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      ctx.imageSmoothingEnabled = true;
+      if (supportsFilter && !g.settings.reducedMotion) {
+        ctx.filter = 'blur(7px)';
+        ctx.globalAlpha = 0.68;
+        ctx.drawImage(bloomCanvas, 0, 0, W, H);
+        ctx.filter = 'none';
+      } else {
+        ctx.globalAlpha = 0.52;
+        ctx.drawImage(bloomCanvas, 0, 0, W, H);
+      }
+      ctx.restore();
+    }
+
+    function drawEdgeBloom(g, vw, vh, bright) {
+      var biome = g.biome || NS.BIOMES[0];
+      var aur = biome.aurora || [82, 212, 198];
+      var moon = biome.moonTint || [130, 186, 244];
+      var litBraziers = 0;
+      for (var i = 0; i < g.braziers.length; i++) {
+        if (g.braziers[i].lit) litBraziers++;
+      }
+      var warmStrength = Math.min(
+        0.22,
+        0.065 + (g.nearBrazier ? 0.055 : 0) + litBraziers * 0.015 + (g.holding ? 0.04 : 0) + (g.combo >= 3 ? 0.045 : 0) + (g.shelterActive ? 0.035 : 0) + g.flareFlash * 0.1
+      );
+      var coolStrength = Math.min(0.16, 0.085 + g.displayStorm * 0.05);
+
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+
+      // Cool moonlight & aurora halation blooming softly along top screen corners & horizon edges
+      var topLeft = ctx.createRadialGradient(0, 0, 12, 0, 0, Math.max(vw, vh) * 0.52);
+      topLeft.addColorStop(0, 'rgba(' + moon[0] + ',' + moon[1] + ',' + moon[2] + ',' + coolStrength.toFixed(3) + ')');
+      topLeft.addColorStop(0.5, 'rgba(' + aur[0] + ',' + aur[1] + ',' + aur[2] + ',' + (coolStrength * 0.36).toFixed(3) + ')');
+      topLeft.addColorStop(1, 'rgba(' + aur[0] + ',' + aur[1] + ',' + aur[2] + ',0)');
+      ctx.fillStyle = topLeft;
+      ctx.fillRect(0, 0, vw, vh);
+
+      // Warm golden cabin-hearth edge bloom radiating softly from the upper-right corner
+      var topRight = ctx.createRadialGradient(vw, 0, 10, vw, 0, Math.max(vw, vh) * 0.48);
+      topRight.addColorStop(0, 'rgba(255, 196, 98, ' + (warmStrength * (0.85 + bright * 0.45)).toFixed(3) + ')');
+      topRight.addColorStop(0.52, 'rgba(246, 152, 64, ' + (warmStrength * 0.28).toFixed(3) + ')');
+      topRight.addColorStop(1, 'rgba(246, 152, 64, 0)');
+      ctx.fillStyle = topRight;
+      ctx.fillRect(0, 0, vw, vh);
+
+      // Subtle warm lantern rim bloom hugging the bottom corners (amplified by braziers / Fever / Flare)
+      var botGlow = ctx.createRadialGradient(vw * 0.5, vh * 1.12, vw * 0.12, vw * 0.5, vh * 1.12, Math.max(vw, vh) * 0.68);
+      botGlow.addColorStop(0, 'rgba(255, 188, 86, ' + (warmStrength * 0.62).toFixed(3) + ')');
+      botGlow.addColorStop(0.55, 'rgba(240, 146, 58, ' + (warmStrength * 0.2).toFixed(3) + ')');
+      botGlow.addColorStop(1, 'rgba(240, 146, 58, 0)');
+      ctx.fillStyle = botGlow;
+      ctx.fillRect(0, 0, vw, vh);
+
+      // Crisp ultra-soft inner edge rim bloom along left and right borders
+      var edgeW = Math.max(46, vw * 0.08);
+      var leftEdge = ctx.createLinearGradient(0, 0, edgeW, 0);
+      leftEdge.addColorStop(0, 'rgba(' + moon[0] + ',' + moon[1] + ',' + moon[2] + ',' + (coolStrength * 0.65).toFixed(3) + ')');
+      leftEdge.addColorStop(1, 'rgba(' + moon[0] + ',' + moon[1] + ',' + moon[2] + ',0)');
+      ctx.fillStyle = leftEdge;
+      ctx.fillRect(0, 0, edgeW, vh);
+
+      var rightEdge = ctx.createLinearGradient(vw, 0, vw - edgeW, 0);
+      rightEdge.addColorStop(0, 'rgba(255, 194, 108, ' + (warmStrength * 0.55).toFixed(3) + ')');
+      rightEdge.addColorStop(1, 'rgba(255, 194, 108, 0)');
+      ctx.fillStyle = rightEdge;
+      ctx.fillRect(vw - edgeW, 0, edgeW, vh);
+
+      ctx.restore();
     }
 
     function resize() {
@@ -824,8 +1066,8 @@
       ctx.closePath();
       ctx.fill();
 
-      // Sculpted snow caps
-      ctx.fillStyle = 'rgba(225, 240, 250, 0.88)';
+      // Sculpted snow caps with crisp icy highlight rim
+      ctx.fillStyle = 'rgba(228, 242, 252, 0.9)';
       ctx.beginPath();
       ctx.moveTo(sway, -57);
       ctx.lineTo(sway * 0.6 + 7.5, -42);
@@ -833,7 +1075,7 @@
       ctx.closePath();
       ctx.fill();
 
-      ctx.fillStyle = 'rgba(210, 232, 245, 0.78)';
+      ctx.fillStyle = 'rgba(214, 234, 248, 0.8)';
       ctx.beginPath();
       ctx.moveTo(sway * 0.6 - 11, -26);
       ctx.quadraticCurveTo(-5, -22, 0, -25);
@@ -844,7 +1086,7 @@
       ctx.closePath();
       ctx.fill();
 
-      ctx.fillStyle = 'rgba(200, 224, 240, 0.72)';
+      ctx.fillStyle = 'rgba(204, 228, 244, 0.75)';
       ctx.beginPath();
       ctx.moveTo(-15, -7);
       ctx.quadraticCurveTo(-6, -3, 0, -6);
@@ -854,6 +1096,16 @@
       ctx.quadraticCurveTo(-7, -3.5, -18.5, -1.5);
       ctx.closePath();
       ctx.fill();
+
+      // Cool moonlight specular highlight tracing left snow ridge
+      ctx.strokeStyle = 'rgba(232, 246, 255, 0.36)';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(sway, -57);
+      ctx.lineTo(sway * 0.6 - 7.5, -42);
+      ctx.moveTo(sway * 0.6 - 11, -26);
+      ctx.lineTo(sway * 0.6 - 14.5, -18.5);
+      ctx.stroke();
 
       // Warm directional bounce-light rim highlight on pine boughs facing braziers/lanterns!
       if (rim && rim.strength > 0.08) {
@@ -981,14 +1233,21 @@
       ctx.arc(x + 4.5, y + 18.5, 1.8, 0, Math.PI * 2);
       ctx.fill();
 
-      // Porch lantern
-      var porchGlow = active || finished ? 0.9 : 0.45;
-      ctx.fillStyle = 'rgba(255, 215, 110, ' + (porchGlow * 0.45).toFixed(2) + ')';
+      // Swaying porch lantern
+      var porchGlow = active || finished ? 0.94 : 0.5;
+      var porchSway = Math.sin(tick * 0.07) * (0.6 + g.displayStorm * 1.4);
+      ctx.fillStyle = 'rgba(255, 215, 110, ' + (porchGlow * 0.52).toFixed(2) + ')';
       ctx.beginPath();
-      ctx.arc(x + 11.5, y + 9, 7, 0, Math.PI * 2);
+      ctx.arc(x + 11.5 + porchSway, y + 9.2, 8.5, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = '#ffd970';
-      ctx.fillRect(x + 10.2, y + 7.2, 2.6, 3.6);
+      ctx.strokeStyle = '#382214';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x + 11.5, y + 4.5);
+      ctx.lineTo(x + 11.5 + porchSway, y + 7.2);
+      ctx.stroke();
+      ctx.fillStyle = '#ffe284';
+      ctx.fillRect(x + 10.1 + porchSway, y + 7.2, 2.8, 3.8);
 
       // Mullioned glowing windows
       var winFlicker = 0.88 + Math.sin(tick * 0.14) * 0.07;
@@ -1061,11 +1320,16 @@
         ctx.fill();
       });
 
-      // Snowbank along base
+      // Snowbank along base with warm flickering hearth reflection
       ctx.fillStyle = '#d7e8f3';
       ctx.beginPath();
       ctx.ellipse(x - 24, y + 32, 16, 4.2, 0, 0, Math.PI * 2);
       ctx.ellipse(x + 24, y + 32, 16, 4.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255, 206, 108, ' + ((active || finished ? 0.34 : 0.16) * (0.9 + Math.sin(tick * 0.16) * 0.1)).toFixed(2) + ')';
+      ctx.beginPath();
+      ctx.ellipse(x - 19, y + 31.5, 11, 2.5, 0, 0, Math.PI * 2);
+      ctx.ellipse(x + 19, y + 31.5, 11, 2.5, 0, 0, Math.PI * 2);
       ctx.fill();
 
       // Ending silhouettes inside windows
@@ -1382,6 +1646,20 @@
       ctx.fill();
       ctx.shadowBlur = 0;
 
+      // Orbiting frost motes around live shadows & stalkers
+      if (!isBanished) {
+        var moteRgb = s.stalker ? '208, 152, 255' : s.chaser ? '255, 148, 128' : '156, 218, 255';
+        for (var om = 0; om < 3; om++) {
+          var oa = tick * (s.stalker ? 0.055 : 0.036) + om * 2.094 + s.x * 0.01;
+          var orx = Math.cos(oa) * (s.r + 7);
+          var ory = Math.sin(oa) * (s.r * 0.56) + 2;
+          ctx.fillStyle = 'rgba(' + moteRgb + ', ' + (0.34 + 0.25 * Math.sin(oa * 2)).toFixed(2) + ')';
+          ctx.beginPath();
+          ctx.arc(orx, ory, 1.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
       if (!s.chaser && !s.stalker && !isBanished) {
         var dirAng = s.horiz ? (s.dir > 0 ? 0 : Math.PI) : (s.dir > 0 ? Math.PI / 2 : -Math.PI / 2);
         var cx = Math.cos(dirAng) * (s.r + 7);
@@ -1505,15 +1783,21 @@
       ctx.fill();
 
       if (scarfMode !== 0) {
+        var flutter = Math.sin(stride * 1.15) * 1.4;
         ctx.fillStyle = '#f2b824';
         drawRoundedRect(ctx, cx - 7.8, cy - 5.5, 15.6, 4.2, 2);
         ctx.fill();
         ctx.strokeStyle = '#a86e0c';
         ctx.lineWidth = 0.8;
         ctx.stroke();
+        // Gently fluttering knitted scarf tail
+        ctx.save();
+        ctx.translate(cx + 4.3, cy - 2);
+        ctx.rotate(flutter * 0.08);
         ctx.fillStyle = '#e5a319';
-        drawRoundedRect(ctx, cx + 2.4, cy - 2, 3.8, scarfMode === 2 ? 10 : 7.5, 1.2);
+        drawRoundedRect(ctx, -1.9, 0, 3.8, scarfMode === 2 ? 10.5 : 8.0, 1.2);
         ctx.fill();
+        ctx.restore();
         if (scarfMode === 2) {
           ctx.fillStyle = '#ffd55e';
           drawRoundedRect(ctx, cx - 7.8, cy - 1.8, 15.6, 3.4, 1.5);
@@ -1919,8 +2203,8 @@
       ctx.fill();
       ctx.restore();
 
-      // 4. Crescent moon / Alpine Dawn sun above horizon
-      var horizonY = Math.min(vh * 0.26, Math.max(82, view.offsetY + 22));
+      // 4. Crescent moon / Alpine Dawn sun above horizon (keeps horizon cleanly above the Cycles snowfield)
+      var horizonY = Math.min(vh * 0.24, Math.max(48, view.offsetY - 6));
       if (biome.id !== 4 && bright < 0.65) {
         var mx = vw * 0.14;
         var my = Math.max(36, horizonY - 40);
@@ -2052,9 +2336,13 @@
         ctx.restore();
       }
 
-      // 6C. Interactive terrain overlays (Deep Snowdrifts & Frozen Ice / Thin Ice Cracks)
+      // 6C. Interactive terrain overlays (Deep Snowdrifts, Frozen Ice & Diamond-Dust Snow Glints)
       drawSnowDrifts(g);
       drawIceZones(g);
+      drawDiamondDust(g);
+
+      // 6C-2. Low-lying drifting atmospheric winter mist gliding over snow and frozen lakes
+      drawAtmosphericFog(g, false);
 
       // Soft footprints in the snow
       for (var fp = 0; fp < g.footprints.length; fp++) {
@@ -2196,23 +2484,31 @@
         ctx.restore();
       }
 
-      // Warm ember particles
+      // Warm ember, snow-kick & crystalline skate particles
       for (var pi = 0; pi < g.particles.length; pi++) {
         var p = g.particles[pi];
-        ctx.fillStyle = p.color || ('rgba(255, 222, 120, ' + Math.max(0, p.life).toFixed(2) + ')');
-        if (!p.color) {
+        var pr2 = (p.r || 2.6) * Math.max(0.25, p.life) + 0.5;
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, Math.min(1, p.life));
+        if (p.glow) {
+          ctx.globalCompositeOperation = 'lighter';
+          ctx.fillStyle = p.color || '#ffe082';
           ctx.beginPath();
-          ctx.arc(p.x, p.y, 2.8 * p.life + 0.6, 0, Math.PI * 2);
+          ctx.arc(p.x, p.y, pr2 * 1.9, 0, Math.PI * 2);
+          ctx.globalAlpha = Math.max(0, p.life * 0.32);
           ctx.fill();
-        } else {
-          ctx.save();
-          ctx.globalAlpha = Math.max(0, p.life);
-          ctx.beginPath();
-          ctx.arc(p.x, p.y, 2.6 * p.life + 0.6, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.restore();
+          ctx.globalAlpha = Math.max(0, Math.min(1, p.life));
         }
+        ctx.fillStyle = p.color || '#ffde78';
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, pr2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
       }
+
+      // 6G. Real multi-pass offscreen blurred light bloom + delicate foreground mist wisps
+      renderWorldBloom(g);
+      drawAtmosphericFog(g, true);
 
       // Confetti
       for (var ci = 0; ci < g.confetti.length; ci++) {
@@ -2299,6 +2595,9 @@
       vig.addColorStop(1, 'rgba(3, 9, 18, ' + Math.min(0.62, darkVig).toFixed(2) + ')');
       ctx.fillStyle = vig;
       ctx.fillRect(0, 0, vw, vh);
+
+      // Subtle cinematic edge bloom & lens halation around viewport perimeter
+      drawEdgeBloom(g, vw, vh, bright);
 
       if (g.state === 'playing' && g.warmth < 35) {
         var frostAlpha = ((35 - g.warmth) / 35) * 0.42;
