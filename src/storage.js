@@ -9,7 +9,7 @@
     return Array.isArray(NS.CHAPTERS) && NS.CHAPTERS.length > 0 ? NS.CHAPTERS.length : 10;
   }
 
-  function zeroStars(count) {
+  function zeroes(count) {
     var out = [];
     for (var i = 0; i < count; i++) out.push(0);
     return out;
@@ -31,7 +31,9 @@
       continueChapter: null,
       tutorialDone: false,
       bestScore: 0,
-      levelStars: zeroStars(chapterCount()),
+      levelStars: zeroes(chapterCount()),
+      bestTimes: zeroes(chapterCount()),
+      storyIds: [],
       settings: {
         pace: 'cosy',
         soundOn: true,
@@ -68,11 +70,22 @@
           data.tutorialDone = Boolean(parsed.tutorialDone);
           data.bestScore = Math.max(0, clampInt(parsed.bestScore, 0, 9999999, 0));
           if (Array.isArray(parsed.levelStars)) {
-            var stars = zeroStars(count);
+            var stars = zeroes(count);
             for (var i = 0; i < count && i < parsed.levelStars.length; i++) {
               stars[i] = clampInt(parsed.levelStars[i], 0, 3, 0);
             }
             data.levelStars = stars;
+          }
+          if (Array.isArray(parsed.bestTimes)) {
+            for (var j = 0; j < count; j++) {
+              var time = parsed.bestTimes[j];
+              if (Number.isFinite(time) && time >= 0.1 && time < 86400) data.bestTimes[j] = time;
+            }
+          }
+          if (Array.isArray(parsed.storyIds)) {
+            for (var id = 0; id < NS.STORY.length; id++) {
+              if (parsed.storyIds.includes(id)) data.storyIds.push(id);
+            }
           }
           if (parsed.settings && typeof parsed.settings === 'object') {
             var s = parsed.settings;

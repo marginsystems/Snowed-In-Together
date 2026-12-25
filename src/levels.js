@@ -531,7 +531,7 @@
     {
       id: 'move',
       icon: 'lantern',
-      keyHint: 'WASD / Arrows / Drag',
+      keyHint: 'WASD / Arrows / Tap / Drag',
       prompt: 'Walk to the glowing lantern'
     },
     {

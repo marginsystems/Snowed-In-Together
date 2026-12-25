@@ -3,6 +3,14 @@
 
   var NS = global.SnowedIn = global.SnowedIn || {};
 
+  // Reaching the cabin earns one star. The other two are independent.
+  NS.chapterGoals = function (chapterIndex, seconds, bumps) {
+    var par = 46 + chapterIndex * 6;
+    var clean = bumps === 0;
+    var onTime = seconds <= par;
+    return { par: par, clean: clean, onTime: onTime, stars: 1 + Number(clean) + Number(onTime) };
+  };
+
   function insideEllipse(x, y, zone, pad) {
     var rx = (zone.rx || 40) + (pad || 0);
     var ry = (zone.ry || 24) + (pad || 0);
@@ -119,7 +127,7 @@
       talkTimer: 9,
       bubble: null,
       nearestTarget: null,
-      foundStory: [],
+      foundStory: saved.storyIds.map(function (id) { return NS.STORY[id]; }),
       levelStars: saved.levelStars.slice(),
       settings: Object.assign({}, saved.settings)
     };
@@ -181,6 +189,22 @@
         if (insideEllipse(x, y, g.windbreaks[i], pad)) return true;
       }
       return false;
+    }
+
+    function confineToField(point) {
+      point.x = Math.max(g.player.r + 12, Math.min(W - g.player.r - 12, point.x));
+      point.y = Math.max(g.player.r + 16, Math.min(H - g.player.r - 12, point.y));
+    }
+
+    function setPointerTarget(pt, held) {
+      var keys = g.keys;
+      if (!pt || g.state !== 'playing' || !g.settings.clickToMove ||
+          keys.left || keys.right || keys.up || keys.down) {
+        g.pointerTarget = null;
+        return;
+      }
+      g.pointerTarget = { x: pt.x, y: pt.y, held: Boolean(held), closest: Infinity, stalled: 0 };
+      confineToField(g.pointerTarget);
     }
 
     function resolveRockCollision(ent, pad) {
@@ -454,6 +478,10 @@
       // Place lanterns cleanly outside rocks, trunks, start, and shelter
       var treeObstacles = biome.trees || [];
       g.lights = [];
+      // Reserve the introductory lantern before spacing the random ones.
+      if (g.chapter === 0) {
+        g.lights.push({ x: START.x + 125, y: START.y - 78, taken: false, p: 0, first: true });
+      }
       var guard = 0;
       while (g.lights.length < cfg.lights && guard < 1200) {
         guard++;
@@ -466,11 +494,6 @@
         if (blockedByRock(lx, ly, 24)) continue;
         if (guard < 850 && !farFrom(lx, ly, treeObstacles, 40)) continue;
         g.lights.push({ x: lx, y: ly, taken: false, p: Math.random() * Math.PI * 2, first: false });
-      }
-      if (g.chapter === 0 && g.lights.length > 0) {
-        g.lights[0].x = START.x + 125;
-        g.lights[0].y = START.y - 78;
-        g.lights[0].first = true;
       }
 
       // Patrol shadows
@@ -573,7 +596,6 @@
         g.bumps = 0;
         g.bestCombo = 0;
         g.hasShield = false;
-        g.foundStory = [];
       }
       if (chIndex >= 1 && chIndex < CHAPTERS.length) {
         saved.continueChapter = chIndex;
@@ -830,15 +852,7 @@
       emit('hud', g);
     }
 
-    function calcStars() {
-      var s = 1;
-      if (g.levelBumps === 0) s++;
-      var parSeconds = 46 + g.chapter * 6;
-      if (g.seconds <= parSeconds) s++;
-      return Math.min(3, s);
-    }
-
-    function reportOwaScore(finalRun) {
+    function reportOwaScore(finalRun, stars) {
       try {
         if (!global.OWA || typeof global.OWA.score !== 'function') return;
         if (g.score > 0) {
@@ -848,7 +862,7 @@
           global.OWA.event(finalRun ? 'journey_complete' : 'chapter_complete', {
             chapter: g.chapter + 1,
             score: Math.round(g.score),
-            stars: g.levelStars[g.chapter],
+            stars: stars,
             pace: g.settings.pace
           });
         }
@@ -880,19 +894,23 @@
 
       var timeBonus = Math.max(0, 130 - Math.floor(g.seconds)) * 2;
       if (timeBonus > 0) g.score += timeBonus;
-      var perfect = g.levelBumps === 0;
-      if (perfect) g.score += 200;
+      var goals = NS.chapterGoals(g.chapter, g.seconds, g.levelBumps);
+      if (goals.clean) g.score += 200;
       if (g.score > g.bestScore) g.bestScore = g.score;
 
-      var stars = calcStars();
-      g.levelStars[g.chapter] = Math.max(g.levelStars[g.chapter] || 0, stars);
+      g.levelStars[g.chapter] = Math.max(g.levelStars[g.chapter] || 0, goals.stars);
+      // Round up so a finish just over the limit never displays as on time.
+      var finishTime = Math.ceil(g.seconds * 10) / 10;
+      var previousTime = saved.bestTimes[g.chapter];
+      var faster = !previousTime || finishTime < previousTime;
+      if (faster) saved.bestTimes[g.chapter] = finishTime;
       var finished = g.chapter >= CHAPTERS.length - 1;
       g.state = finished ? 'finished' : 'won';
       saved.tutorialDone = true;
       saved.continueChapter = finished ? null : g.chapter + 1;
       persist();
 
-      reportOwaScore(finished);
+      reportOwaScore(finished, goals.stars);
 
       if (finished) {
         for (var ci = 0; ci < 5; ci++) {
@@ -903,10 +921,14 @@
       emit('win', {
         finished: finished,
         chapter: g.chapter,
-        stars: stars,
+        stars: goals.stars,
+        goals: goals,
+        finishTime: finishTime,
+        bestTime: saved.bestTimes[g.chapter],
+        improved: Boolean(previousTime && faster),
         score: g.score,
         timeBonus: timeBonus,
-        perfect: perfect,
+        perfect: goals.clean,
         seconds: g.seconds,
         levelBumps: g.levelBumps,
         bestCombo: Math.max(1, g.bestCombo)
@@ -1296,13 +1318,27 @@
       if (g.keys.right) dx += 1;
       if (g.keys.up) dy -= 1;
       if (g.keys.down) dy += 1;
-      if (dx === 0 && dy === 0 && g.pointerTarget && g.settings.clickToMove) {
-        var pdx = g.pointerTarget.x - g.player.x;
-        var pdy = g.pointerTarget.y - g.player.y;
+      var target = g.pointerTarget;
+      if (target) {
+        var pdx = target.x - g.player.x;
+        var pdy = target.y - g.player.y;
         var pdist = Math.hypot(pdx, pdy);
-        if (pdist > 8) {
+        // A tap ends on arrival, or when a rock blocks progress. A held
+        // pointer can steer again even after the pair catches up with it.
+        if (!target.held) {
+          if (pdist < target.closest - 30 * dt) {
+            target.closest = pdist;
+            target.stalled = 0;
+          } else {
+            target.stalled += dt;
+          }
+          if (pdist <= 8 || target.stalled >= 0.6) g.pointerTarget = null;
+        }
+        if (g.pointerTarget && pdist > 8) {
           dx = pdx / pdist;
           dy = pdy / pdist;
+          // Carry a fast dash through the destination instead of turning back.
+          if (!target.held && g.dashActive > 0 && pdist <= moveSpeed * dt) g.pointerTarget = null;
         }
       } else if (dx || dy) {
         var len = Math.hypot(dx, dy);
@@ -1345,10 +1381,9 @@
       var speedNow = Math.hypot(g.player.vx, g.player.vy);
       g.moving = Boolean(dx || dy || speedNow > 22);
 
-      var nextX = g.player.x + (g.player.vx + pushX) * dt;
-      var nextY = g.player.y + (g.player.vy + pushY) * dt;
-      g.player.x = Math.max(g.player.r + 12, Math.min(W - g.player.r - 12, nextX));
-      g.player.y = Math.max(g.player.r + 16, Math.min(H - g.player.r - 12, nextY));
+      g.player.x += (g.player.vx + pushX) * dt;
+      g.player.y += (g.player.vy + pushY) * dt;
+      confineToField(g.player);
       resolveRockCollision(g.player, g.player.r - 4);
 
       if (g.moving) {
@@ -1427,7 +1462,7 @@
       if (g.holding && (dx || dy)) g.holding = false;
       if (g.holding) {
         var rate = g.isTutorial ? 16 : 3.6;
-        g.warmth = Math.min(92, g.warmth + rate * dt);
+        if (g.warmth < 92) g.warmth = Math.min(92, g.warmth + rate * dt);
         g.holdFx -= dt;
         if (g.holdFx <= 0) {
           g.holdFx = 1.1;
@@ -1569,7 +1604,13 @@
           } else {
             addScore(pts, L.x, L.y - 18, '+' + pts + (g.combo >= 3 ? ' FEVER x' + g.combo : g.combo >= 2 ? ' x' + g.combo : ''));
             var beat = NS.storyForChapter(g.chapter, g.collected);
-            if (g.foundStory.indexOf(beat.text) === -1) g.foundStory.push(beat.text);
+            if (!saved.storyIds.includes(beat.index)) {
+              // Keep the journal in reading order even when replaying chapters out of order.
+              saved.storyIds.push(beat.index);
+              saved.storyIds.sort(function (a, b) { return a - b; });
+              g.foundStory = saved.storyIds.map(function (id) { return NS.STORY[id]; });
+              persist();
+            }
 
             // Preserve the iconic Scarf Moment in Ch 9!
             if (beat.index === 13 && !g.scarfGiven) {
@@ -1665,8 +1706,11 @@
       toggleHoldHands: toggleHoldHands,
       triggerHint: triggerHint,
       updateSetting: updateSetting,
-      setKey: function (dir, pressed) { g.keys[dir] = pressed; },
-      setPointerTarget: function (pt) { g.pointerTarget = pt; }
+      setKey: function (dir, pressed) {
+        g.keys[dir] = pressed;
+        if (pressed) g.pointerTarget = null;
+      },
+      setPointerTarget: setPointerTarget
     };
   }
 

@@ -17,7 +17,8 @@
 
   <!-- Minimal Architectural HUD (shown during gameplay) -->
   <div class="hud" id="hud" hidden>
-    <div class="hud-top-center" aria-label="Game status">
+    <div class="play-area" id="playArea" aria-hidden="true"></div>
+    <div class="hud-status" aria-label="Game status">
       <span class="hud-stage" id="hudStage">CH 1 / 10</span>
       <span class="hud-biome" id="hudBiome">Midnight Pines</span>
       <span class="hud-sep" aria-hidden="true"></span>
@@ -33,6 +34,12 @@
       <span class="hud-sep storm-sep" aria-hidden="true"></span>
       <span class="storm-chip" id="stormChip"><span>Light</span></span>
       <span class="wind-chip" id="windChip" hidden></span>
+    </div>
+
+    <div class="hud-goals" id="hudGoals" role="group" aria-label="Bonus stars" hidden>
+      <span class="hud-goal" id="cleanGoal"></span>
+      <span class="hud-sep" aria-hidden="true"></span>
+      <span class="hud-goal" id="timeGoal"></span>
     </div>
 
     <div class="hud-top-right">
@@ -157,9 +164,9 @@
   <!-- Sharp Editorial Result Overlay (Tutorial Complete / Chapter Clear / Epilogue) -->
   <div class="modal-backdrop" id="resultModal" hidden>
     <div class="result-panel" role="dialog" aria-labelledby="resultHeading">
-      <div class="stars-row" id="resultStars" hidden></div>
       <div class="result-emblem" id="resultEmblem" hidden></div>
       <h2 id="resultHeading">Safe in the Shelter</h2>
+      <div class="stars-row" id="resultStars" role="group" hidden></div>
       <p class="result-sub" id="resultSub"></p>
       <p class="result-quote" id="resultQuote" hidden></p>
       <div class="stat-grid" id="resultStats" hidden></div>

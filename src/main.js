@@ -6,10 +6,25 @@
 
   function $(id) { return document.getElementById(id); }
 
-  function fmtTime(sec) {
+  function fmtTime(sec, tenths) {
     var m = Math.floor(sec / 60);
     var r = Math.floor(sec % 60);
-    return m + ':' + (r < 10 ? '0' : '') + r;
+    return m + ':' + (r < 10 ? '0' : '') + r + (tenths ? '.' + (Math.round(sec * 10) % 10) : '');
+  }
+
+  function star(earned) {
+    return earned ? icon('starFull', { className: 'star-on' }) : icon('starEmpty', { className: 'star-off' });
+  }
+
+  function bumpsText(count) {
+    return count === 0 ? 'No bumps' : count + (count === 1 ? ' bump' : ' bumps');
+  }
+
+  function resultGoal(label, met, detail) {
+    return '<div class="result-goal" role="img" aria-label="' + label +
+      (met ? ', star earned' : ', star missed') + (detail ? ', ' + detail : '') + '">' +
+      star(met) + '<span>' + label + '</span>' +
+      (detail ? '<small>' + detail + '</small>' : '') + '</div>';
   }
 
   function escapeHtml(str) {
@@ -24,7 +39,7 @@
     var canvas = $('game');
     var saved = NS.storage.load();
     var audio = NS.createAudio();
-    var renderer = NS.createRenderer(canvas);
+    var renderer = NS.createRenderer(canvas, $('playArea'));
     var CHAPTERS = NS.CHAPTERS;
     var STORY_TOTAL = NS.STORY.length;
     var MAX_STARS = CHAPTERS.length * 3;
@@ -34,6 +49,9 @@
       hudStage: $('hudStage'),
       hudBiome: $('hudBiome'),
       lanternPips: $('lanternPips'),
+      hudGoals: $('hudGoals'),
+      timeGoal: $('timeGoal'),
+      cleanGoal: $('cleanGoal'),
       warmthCluster: $('warmthCluster'),
       warmthIcon: $('warmthIcon'),
       warmthBar: $('warmthBar'),
@@ -169,7 +187,7 @@
       ui.hud.classList.toggle('has-dpad', show);
     }
 
-    function setBtnContentIfChanged(el, key, html) {
+    function setContentIfChanged(el, key, html) {
       if (el.dataset.renderKey === key) return;
       el.dataset.renderKey = key;
       el.innerHTML = html;
@@ -196,14 +214,14 @@
       var hasContinue = NS.storage.isValidContinue(saved.continueChapter, CHAPTERS.length);
       if (hasContinue) {
         var chNum = saved.continueChapter + 1;
-        setBtnContentIfChanged(ui.btnTitlePrimary, 'continue-' + chNum, icon('play') + '<span>Continue Ch. ' + chNum + '</span>');
+        setContentIfChanged(ui.btnTitlePrimary, 'continue-' + chNum, icon('play') + '<span>Continue Ch. ' + chNum + '</span>');
         ui.btnTitlePrimary.dataset.action = 'continue';
-        setBtnContentIfChanged(ui.btnTitleSecA, 'new', icon('restart') + '<span>New Run</span>');
+        setContentIfChanged(ui.btnTitleSecA, 'new', icon('restart') + '<span>New Run</span>');
         ui.btnTitleSecA.dataset.action = 'new';
       } else if (saved.tutorialDone) {
-        setBtnContentIfChanged(ui.btnTitlePrimary, 'play', icon('play') + '<span>Play Ch. 1</span>');
+        setContentIfChanged(ui.btnTitlePrimary, 'play', icon('play') + '<span>Play Ch. 1</span>');
         ui.btnTitlePrimary.dataset.action = 'new';
-        setBtnContentIfChanged(ui.btnTitleSecA, 'tutorial', icon('lantern') + '<span>Tutorial</span>');
+        setContentIfChanged(ui.btnTitleSecA, 'tutorial', icon('lantern') + '<span>Tutorial</span>');
         ui.btnTitleSecA.dataset.action = 'tutorial';
       } else {
         // Matches pre-rendered index.html defaults verbatim -> zero DOM mutation / zero CLS!
@@ -238,26 +256,37 @@
     }
 
     function renderHud(g) {
-      var ch = CHAPTERS[g.chapter] || CHAPTERS[0];
       var biome = g.biome || NS.BIOMES[0];
       ui.hudStage.textContent = g.isTutorial ? 'TUTORIAL' : 'CH ' + (g.chapter + 1) + ' / ' + CHAPTERS.length;
       ui.hudBiome.textContent = g.isTutorial ? 'First Steps' : biome.name;
 
       // Lantern pips (compact counter for 6-8 lanterns so HUD width stays sleek)
-      var pipKey = g.collected + '/' + g.totalLights;
+      var pipKey = g.shelterActive ? 'home' : g.collected + '/' + g.totalLights;
       if (ui.lanternPips.dataset.pipKey !== pipKey) {
         ui.lanternPips.dataset.pipKey = pipKey;
-        if (g.totalLights <= 5) {
-          var pipsHtml = '';
-          for (var i = 0; i < g.totalLights; i++) {
-            var lit = i < g.collected;
-            pipsHtml += '<span class="lantern-pip' + (lit ? ' lit' : '') + '">' + icon(lit ? 'lantern' : 'lanternOff') + '</span>';
-          }
-          ui.lanternPips.innerHTML = pipsHtml;
+        ui.lanternPips.setAttribute('aria-label', g.shelterActive ? 'Reach the cabin' : pipKey + ' lanterns');
+        if (g.shelterActive) {
+          ui.lanternPips.innerHTML = '<span class="lantern-compact">' + icon('cabin') + ' Cabin</span>';
         } else {
-          ui.lanternPips.innerHTML =
-            '<span class="lantern-compact">' + icon('lantern') + '<span>' + g.collected + ' / ' + g.totalLights + '</span></span>';
+          var pipsHtml = '';
+          if (g.totalLights <= 5) {
+            for (var i = 0; i < g.totalLights; i++) {
+              var lit = i < g.collected;
+              pipsHtml += '<span class="lantern-pip' + (lit ? ' lit' : '') + '">' + icon(lit ? 'lantern' : 'lanternOff') + '</span>';
+            }
+          }
+          ui.lanternPips.innerHTML = pipsHtml +
+            '<span class="lantern-compact">' + icon('lantern') + '<span>' + pipKey + '</span></span>';
         }
+      }
+
+      ui.hudGoals.hidden = g.isTutorial;
+      if (!g.isTutorial) {
+        var goals = NS.chapterGoals(g.chapter, g.seconds, g.levelBumps);
+        var clock = goals.onTime ? fmtTime(g.seconds) + ' / ' + fmtTime(goals.par) : 'Over ' + fmtTime(goals.par);
+        setContentIfChanged(ui.cleanGoal, String(g.levelBumps),
+          star(goals.clean) + '<span>' + bumpsText(g.levelBumps) + '</span>');
+        setContentIfChanged(ui.timeGoal, clock + goals.onTime, star(goals.onTime) + '<span>' + clock + '</span>');
       }
 
       // Warmth gauge
@@ -341,7 +370,6 @@
       if (g.isTutorial && g.state === 'playing') {
         renderTutorialBar({ step: g.tutorialStep });
       }
-      void ch;
     }
 
     function renderResultModal(st) {
@@ -367,7 +395,12 @@
 
       ui.resultEmblem.hidden = true;
       ui.resultStars.hidden = false;
-      ui.resultStars.innerHTML = NS.starsSvg(w.stars, 3);
+      ui.resultStars.setAttribute('aria-label', w.stars + ' of 3 chapter stars');
+      ui.resultStars.classList.toggle('still', game.state.settings.reducedMotion);
+      ui.resultStars.innerHTML =
+        resultGoal('Reach the cabin', true, 'Safe inside') +
+        resultGoal('No bumps', w.goals.clean, w.goals.clean ? '+200 pts' : bumpsText(w.levelBumps)) +
+        resultGoal('By ' + fmtTime(w.goals.par), w.goals.onTime, fmtTime(w.finishTime, true));
       ui.resultStats.hidden = false;
 
       if (st === 'finished') {
@@ -379,7 +412,8 @@
         ui.resultStats.innerHTML =
           '<div class="stat-cell"><span class="stat-label">Score</span><span class="stat-num">' + w.score + '</span></div>' +
           '<div class="stat-cell"><span class="stat-label">Stars</span><span class="stat-num">' + totalStars + ' / ' + MAX_STARS + '</span></div>' +
-          '<div class="stat-cell"><span class="stat-label">Story</span><span class="stat-num">' + game.state.foundStory.length + ' / ' + STORY_TOTAL + '</span></div>';
+          '<div class="stat-cell"><span class="stat-label">Story</span><span class="stat-num">' + game.state.foundStory.length + ' / ' + STORY_TOTAL + '</span></div>' +
+          '<div class="final-best">' + (w.improved ? 'New chapter best' : 'Chapter best') + ' · ' + fmtTime(w.bestTime, true) + '</div>';
         ui.btnResultPrimary.innerHTML = icon('play') + '<span>Play Again</span>';
         ui.btnResultPrimary.dataset.action = 'new_run';
         ui.btnResultSecondary.innerHTML = icon('book') + '<span>Story</span>';
@@ -388,12 +422,13 @@
       } else {
         var nextCfg = CHAPTERS[w.chapter + 1];
         ui.resultHeading.textContent = 'Chapter ' + (w.chapter + 1) + ' Complete';
-        ui.resultSub.textContent = nextCfg ? nextCfg.shortTitle + ' - ' + nextCfg.title + ': ' + nextCfg.teaser : 'Safe in the warm shelter.';
+        ui.resultSub.textContent = nextCfg ? 'Next up, ' + nextCfg.title + '. ' + nextCfg.teaser : 'Safe in the warm shelter.';
         ui.resultQuote.hidden = true;
         ui.resultStats.innerHTML =
-          '<div class="stat-cell"><span class="stat-label">Score</span><span class="stat-num">' + w.score + '</span></div>' +
-          '<div class="stat-cell"><span class="stat-label">Time</span><span class="stat-num">' + fmtTime(w.seconds) + '</span></div>' +
-          '<div class="stat-cell"><span class="stat-label">Bumps</span><span class="stat-num">' + w.levelBumps + '</span></div>';
+          '<div class="stat-cell"><span class="stat-label">Run score</span><span class="stat-num">' + w.score + '</span></div>' +
+          '<div class="stat-cell"><span class="stat-label">Time bonus</span><span class="stat-num">+' + w.timeBonus + '</span></div>' +
+          '<div class="stat-cell"><span class="stat-label">' + (w.improved ? 'New best' : 'Best time') +
+          '</span><span class="stat-num">' + fmtTime(w.bestTime, true) + '</span></div>';
         ui.btnResultPrimary.innerHTML = icon('play') + '<span>Chapter ' + (w.chapter + 2) + '</span>';
         ui.btnResultPrimary.dataset.action = 'next_chapter';
         ui.btnResultSecondary.innerHTML = icon('restart') + '<span>Replay</span>';
@@ -415,6 +450,7 @@
         syncTitleCard();
       } else if (st === 'won' || st === 'finished' || st === 'tutorial_won') {
         ui.tutorialBar.hidden = true;
+        ui.toast.classList.remove('show');
         renderResultModal(st);
       } else {
         ui.resultModal.hidden = true;
@@ -435,8 +471,9 @@
           '<div class="goal-tile">' + icon('brazier') + '<span>Light Braziers</span></div>' +
           '<div class="goal-tile">' + icon('cabin') + '<span>Reach Hearth</span></div>' +
         '</div>' +
+        '<p class="star-guide">' + star(true) + 'Reach the cabin for one star. Earn extra stars for avoiding bumps and finishing by the target time.</p>' +
         '<div class="key-list">' +
-          '<div class="key-row"><span class="key-row-label">' + icon('controls') + 'Move / Skate</span><span class="key-row-keys"><span class="keycap">WASD</span><span class="keycap">Arrows</span><span class="keycap">Drag</span></span></div>' +
+          '<div class="key-row"><span class="key-row-label">' + icon('controls') + 'Move / Skate</span><span class="key-row-keys"><span class="keycap">WASD</span><span class="keycap">Arrows</span><span class="keycap">Tap / Drag</span></span></div>' +
           '<div class="key-row"><span class="key-row-label">' + icon('dash') + 'Dash (brake on ice / cross drifts)</span><span class="key-row-keys"><span class="keycap">Space</span></span></div>' +
           '<div class="key-row"><span class="key-row-label">' + icon('hands') + 'Hold Hands (warm up &amp; brace gale)</span><span class="key-row-keys"><span class="keycap">E</span></span></div>' +
           '<div class="key-row"><span class="key-row-label">' + icon('flare') + 'Lantern Flare Pulse (Ch. 7+)</span><span class="key-row-keys"><span class="keycap">Q</span></span></div>' +
@@ -464,7 +501,7 @@
             segBtn('dpadMode', 'on', 'On', s.dpadMode === 'on') +
             segBtn('dpadMode', 'off', 'Off', s.dpadMode === 'off') +
           '</div></div>' +
-          '<div class="opt-row"><div class="opt-meta"><strong>Click / Drag to Walk</strong><span>Walk toward mouse or touch pointer</span></div><div class="seg">' +
+          '<div class="opt-row"><div class="opt-meta"><strong>Click or Tap to Walk</strong><span>Pick a destination or drag to steer</span></div><div class="seg">' +
             segBtn('clickToMove', 'true', 'On', s.clickToMove) +
             segBtn('clickToMove', 'false', 'Off', !s.clickToMove) +
           '</div></div>' +
@@ -485,7 +522,9 @@
 
     function renderChaptersTab() {
       var g = game.state;
-      var html = '<div class="chapter-list">';
+      var earned = g.levelStars.reduce(function (a, b) { return a + b; }, 0);
+      var html = '<div class="journal-head"><span>Chapter stars</span><strong>' + earned + ' / ' + MAX_STARS +
+        '</strong></div><div class="chapter-list">';
       html +=
         '<button type="button" class="chapter-item' + (g.isTutorial && g.state !== 'title' ? ' current' : '') + '" data-jump="tutorial">' +
           '<div><span class="chapter-title">Tutorial - First Steps</span><span class="chapter-sub">Move, Dash, Hold Hands, Cabin</span></div>' +
@@ -499,7 +538,10 @@
           '<button type="button" class="chapter-item' + (cur ? ' current' : '') + '" data-jump="' + ch.index + '">' +
             '<div><span class="chapter-title">' + escapeHtml(ch.shortTitle + ' - ' + ch.title) + '</span>' +
             '<span class="chapter-sub">' + escapeHtml(biome.name + ' · ' + ch.mechanicTag + ' · ' + ch.lights + ' lights') + '</span></div>' +
-            '<span class="chapter-stars">' + NS.starsSvg(g.levelStars[ch.index] || 0, 3) + '</span>' +
+            '<span class="chapter-record"><span class="chapter-stars" role="img" aria-label="' + g.levelStars[ch.index] +
+            ' of 3 stars">' + NS.starsSvg(g.levelStars[ch.index], 3) + '</span>' +
+            (saved.bestTimes[ch.index] ? 'Best ' + fmtTime(saved.bestTimes[ch.index], true) :
+              'Goal ' + fmtTime(NS.chapterGoals(ch.index, 0, 0).par)) + '</span>' +
           '</button>';
       });
 
@@ -533,6 +575,7 @@
 
     function setTab(tabName) {
       activeTab = tabName;
+      ui.tabControls.parentElement.scrollTop = 0;
       document.querySelectorAll('.drawer-tabs .tab-btn').forEach(function (btn) {
         var isOn = btn.getAttribute('data-tab') === tabName;
         btn.classList.toggle('active', isOn);
@@ -718,21 +761,41 @@
       btn.addEventListener('contextmenu', function (e) { e.preventDefault(); });
     });
 
+    var walkGesture = null;
+    function movedBeyondTap(e) {
+      return Math.hypot(e.clientX - walkGesture.x, e.clientY - walkGesture.y) > 8;
+    }
+
     canvas.addEventListener('pointerdown', function (e) {
       if (e.pointerType === 'touch') {
         coarsePointer = true;
         syncDpadVisibility();
       }
-      if (game.state.state !== 'playing' || !game.state.settings.clickToMove) return;
-      game.setPointerTarget(renderer.screenToWorld(e.clientX, e.clientY));
+      if (e.button !== 0 || (game.state.pointerTarget && game.state.pointerTarget.held)) return;
+      game.setPointerTarget(renderer.screenToWorld(e.clientX, e.clientY), true);
+      if (!game.state.pointerTarget) return;
+      walkGesture = { id: e.pointerId, x: e.clientX, y: e.clientY, start: e.timeStamp, dragging: false };
       try { canvas.setPointerCapture(e.pointerId); } catch (_e) {}
     });
     canvas.addEventListener('pointermove', function (e) {
-      if (game.state.state !== 'playing' || !game.state.pointerTarget || !game.state.settings.clickToMove) return;
-      game.setPointerTarget(renderer.screenToWorld(e.clientX, e.clientY));
+      if (!walkGesture || walkGesture.id !== e.pointerId || !game.state.pointerTarget) return;
+      if (!walkGesture.dragging && !movedBeyondTap(e)) return;
+      walkGesture.dragging = true;
+      game.setPointerTarget(renderer.screenToWorld(e.clientX, e.clientY), true);
     });
-    canvas.addEventListener('pointerup', function () { game.setPointerTarget(null); });
-    canvas.addEventListener('pointercancel', function () { game.setPointerTarget(null); });
+
+    function endWalkGesture(e) {
+      if (!walkGesture || walkGesture.id !== e.pointerId) return;
+      // A short, still press leaves the destination in place. Releasing a
+      // drag or a long press stops steering, as does losing pointer capture.
+      var tapped = e.type === 'pointerup' && !walkGesture.dragging &&
+        !movedBeyondTap(e) && e.timeStamp - walkGesture.start < 300;
+      walkGesture = null;
+      game.setPointerTarget(tapped ? game.state.pointerTarget : null);
+    }
+    global.addEventListener('pointerup', endWalkGesture);
+    global.addEventListener('pointercancel', endWalkGesture);
+    canvas.addEventListener('lostpointercapture', endWalkGesture);
 
     var dirMap = {
       ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
@@ -812,7 +875,7 @@
 
     document.addEventListener('visibilitychange', function () {
       if (document.hidden && game.state.state === 'playing') {
-        game.pause();
+        openDrawer('controls');
       }
     });
 

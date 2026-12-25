@@ -65,7 +65,7 @@
     }
   }
 
-  function createRenderer(canvas) {
+  function createRenderer(canvas, playArea) {
     var ctx = canvas.getContext('2d');
     var W = NS.WORLD.W;
     var H = NS.WORLD.H;
@@ -239,7 +239,9 @@
           data[idx] = Math.min(255, Math.round(r * 255));
           data[idx + 1] = Math.min(255, Math.round(gr * 255));
           data[idx + 2] = Math.min(255, Math.round(b * 255));
-          data[idx + 3] = 255;
+          // Ease the additive light into the perimeter snow at the field edge.
+          var edge = Math.min(x, y, BL_W - 1 - x, BL_H - 1 - y);
+          data[idx + 3] = 255 * Math.min(1, edge / 6);
           idx += 4;
         }
       }
@@ -583,20 +585,21 @@
         canvas.height = Math.round(vh * dpr);
       }
 
-      // Full-bleed viewport framing: leave clean breathing room for top HUD and bottom dock
-      var padTop = vh < 520 ? 44 : 52;
-      var padBottom = vh < 520 ? 50 : 62;
-      var padSide = vw < 520 ? 6 : 16;
-      var availW = Math.max(200, vw - padSide * 2);
-      var availH = Math.max(160, vh - padTop - padBottom);
+      // Keep the full-screen background. Fit the walkable field between the controls.
+      var area = playArea && playArea.getBoundingClientRect();
+      if (!area || !area.width || !area.height) {
+        area = { left: 12, top: 48, width: vw - 24, height: vh - 100 };
+      }
+      var availW = area.width;
+      var availH = area.height;
       var scale = Math.min(availW / W, availH / H);
 
       view.width = vw;
       view.height = vh;
       view.dpr = dpr;
       view.scale = scale;
-      view.offsetX = (vw - W * scale) * 0.5;
-      view.offsetY = padTop + (availH - H * scale) * 0.5;
+      view.offsetX = area.left + (availW - W * scale) * 0.5;
+      view.offsetY = area.top + (availH - H * scale) * 0.5;
     }
 
     function screenToWorld(clientX, clientY) {
@@ -1464,6 +1467,32 @@
       ctx.restore();
     }
 
+    function drawWalkTarget(g) {
+      var target = g.pointerTarget;
+      if (!target || g.state !== 'playing') return;
+      // A frost-white ring stays distinct from the gold objective trail.
+      var glint = g.settings.reducedMotion ? 0 : Math.sin(g.elapsedInLevel * 5);
+      var size = Math.max(1, 0.72 / view.scale);
+      ctx.save();
+      ctx.translate(target.x, target.y);
+      ctx.scale(size, size);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 16, 9, 0, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(7, 29, 48, 0.88)';
+      ctx.lineWidth = 4.5;
+      ctx.stroke();
+      ctx.strokeStyle = '#b8f5ff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      drawStarShape(ctx, 13, -5, 5.5 + glint, 1.9, 4);
+      ctx.strokeStyle = '#12334a';
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+      ctx.fillStyle = '#f4ffff';
+      ctx.fill();
+      ctx.restore();
+    }
+
     function drawBonus(bonus, bonusTimer, tick) {
       var bp = 1 + Math.sin(tick * 0.14) * 0.1;
       ctx.save();
@@ -2139,6 +2168,36 @@
       ctx.restore();
     }
 
+    // A distant treeline breaks up the straight join between the ridge and
+    // the snow. Its silhouette only changes when the viewport width does.
+    var treelineWidth = 0;
+    var treeline;
+    function drawTreeline(width, horizon, snowColor) {
+      if (treelineWidth !== width) {
+        treelineWidth = width;
+        treeline = new Path2D();
+        var rand = makeRng(1907);
+        treeline.moveTo(0, 6);
+        for (var x = 0; x < width + 10; x += 4 + rand() * 5) {
+          var base = -5 + Math.sin(x * 0.022) * 3 + Math.sin(x * 0.051) * 1.5;
+          var height = 6 + rand() * 13;
+          treeline.lineTo(x - 6, base);
+          treeline.lineTo(x, base - height);
+          treeline.lineTo(x + 6, base);
+        }
+        treeline.lineTo(width, 6);
+        treeline.closePath();
+      }
+      ctx.save();
+      ctx.translate(0, horizon);
+      var mist = ctx.createLinearGradient(0, -28, 0, 0);
+      mist.addColorStop(0, 'rgba(11, 25, 42, 0.6)');
+      mist.addColorStop(1, snowColor);
+      ctx.fillStyle = mist;
+      ctx.fill(treeline);
+      ctx.restore();
+    }
+
     function render(g) {
       resize();
       if (g.bounceDirty) {
@@ -2261,12 +2320,13 @@
       var outerR = Math.max(8, Math.round(amb[0] * 0.78 + 4));
       var outerG = Math.max(16, Math.round(amb[1] * 0.95 + 10));
       var outerB = Math.max(28, Math.round(amb[2] * 1.15 + 18));
-      var floorGrad = ctx.createLinearGradient(0, horizonY - 10, 0, vh);
-      floorGrad.addColorStop(0, 'rgb(' + outerR + ',' + outerG + ',' + outerB + ')');
-      floorGrad.addColorStop(0.55, 'rgb(' + Math.max(6, outerR - 2) + ',' + Math.max(12, outerG - 2) + ',' + Math.max(22, outerB - 2) + ')');
-      floorGrad.addColorStop(1, 'rgb(' + Math.max(5, outerR - 5) + ',' + Math.max(10, outerG - 6) + ',' + Math.max(18, outerB - 8) + ')');
+      var edgeColor = 'rgb(' + outerR + ',' + outerG + ',' + outerB + ')';
+      var floorGrad = ctx.createLinearGradient(0, horizonY - 36, 0, horizonY);
+      floorGrad.addColorStop(0, 'rgba(' + outerR + ',' + outerG + ',' + outerB + ',0)');
+      floorGrad.addColorStop(1, edgeColor);
       ctx.fillStyle = floorGrad;
-      ctx.fillRect(0, horizonY - 6, vw, vh - horizonY + 10);
+      ctx.fillRect(0, horizonY - 36, vw, vh);
+      drawTreeline(vw, horizonY, edgeColor);
 
       // 6. Enter Playable World Space
       ctx.save();
@@ -2284,7 +2344,6 @@
       if (lm && lm.complete && lm.naturalWidth > 0) {
         ctx.drawImage(lm, 0, 0, W, H);
         // Deep 64px feathered edge melt so the Cycles stage dissolves seamlessly into perimeter forest
-        var edgeColor = 'rgb(' + outerR + ',' + outerG + ',' + outerB + ')';
         var edgeMid = 'rgba(' + outerR + ',' + outerG + ',' + outerB + ',0.55)';
         var edgeClear = 'rgba(' + outerR + ',' + outerG + ',' + outerB + ',0)';
         var fadeD = 68;
@@ -2377,6 +2436,7 @@
       // 6E. Outer perimeter border pines
       for (var bi2 = 0; bi2 < borderTrees.length; bi2++) {
         var bt = borderTrees[bi2];
+        if (view.offsetY + bt.y * view.scale < horizonY) continue;
         drawPineTree(bt.x, bt.y, bt.s, bt.tone, bt.phase, g.displayStorm, tick, g.settings.reducedMotion, null);
       }
 
@@ -2451,6 +2511,8 @@
 
       // Cozy log cabin shelter
       drawShelter(g);
+
+      drawWalkTarget(g);
 
       // Frost shadows & Stalkers
       for (var shi = 0; shi < g.shadows.length; shi++) {
